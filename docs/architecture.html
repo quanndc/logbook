@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LogBook Architecture</title>
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #14171c;
+    --panel-2: #191d23;
+    --border: rgba(255,255,255,0.08);
+    --text: #e8eaed;
+    --text-dim: #9aa0a8;
+    --text-faint: #6b7178;
+    --green: #3ddc84;
+    --blue: #5b9cf6;
+    --purple: #b78af0;
+    --red: #f0665b;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.55;
+    padding: 32px 16px 80px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { margin-bottom: 40px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+    color: var(--green); background: rgba(61,220,132,0.12);
+    padding: 4px 10px; border-radius: 999px; margin-bottom: 14px;
+  }
+  h1 { font-size: 30px; margin: 0 0 8px; font-weight: 800; }
+  .subtitle { color: var(--text-dim); font-size: 15px; max-width: 640px; }
+  h2 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--text-faint); font-weight: 700; margin: 56px 0 18px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  h2::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 20px 22px;
+  }
+  .grid { display: grid; gap: 14px; }
+  .grid-2 { grid-template-columns: repeat(2, 1fr); }
+  .grid-3 { grid-template-columns: repeat(3, 1fr); }
+  @media (max-width: 720px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+
+  /* pipeline diagram */
+  .pipeline { display: flex; flex-direction: column; gap: 0; align-items: center; }
+  .stage {
+    width: 100%; max-width: 460px;
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 18px; text-align: center;
+    position: relative;
+  }
+  .stage.io { background: rgba(255,255,255,0.04); }
+  .stage.data-flow { border-color: rgba(61,220,132,0.3); }
+  .stage .num { color: var(--green); font-weight: 700; font-size: 12px; }
+  .stage .label { font-weight: 600; font-size: 14.5px; margin-top: 2px; }
+  .stage .sub { color: var(--text-faint); font-size: 12px; margin-top: 3px; }
+  .arrow { color: var(--text-faint); font-size: 20px; margin: 6px 0; }
+  .side-branch {
+    display: flex; align-items: center; gap: 10px; margin: 8px 0;
+    font-size: 11.5px; color: var(--text-faint);
+  }
+  .side-branch .pill {
+    background: rgba(91,156,246,0.12); color: var(--blue);
+    border: 1px solid rgba(91,156,246,0.3);
+    padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+  }
+  .loop-note {
+    font-size: 11.5px; color: #d99a4e; background: rgba(217,154,78,0.1);
+    border: 1px solid rgba(217,154,78,0.3); border-radius: 8px;
+    padding: 6px 12px; margin: 4px 0;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--text-faint); font-weight: 600; text-transform: uppercase; font-size: 10.5px; letter-spacing: 0.04em; }
+  td.mono, th.mono { font-family: var(--mono); }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+  .tool-list { display: grid; gap: 10px; }
+  .tool {
+    display: flex; gap: 12px; align-items: flex-start;
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .tool .name {
+    font-family: var(--mono); font-size: 12.5px; font-weight: 700;
+    color: var(--blue); background: rgba(91,156,246,0.12);
+    padding: 4px 8px; border-radius: 6px; white-space: nowrap;
+  }
+  .tool .desc { font-size: 13px; color: var(--text-dim); }
+
+  .stat-tile { text-align: left; }
+  .stat-tile .value { font-size: 22px; font-weight: 800; }
+  .stat-tile .key { font-size: 11.5px; color: var(--text-faint); margin-top: 2px; }
+  .green { color: var(--green); } .blue { color: var(--blue); } .purple { color: var(--purple); } .red { color: var(--red); }
+
+  .footnote { color: var(--text-faint); font-size: 12px; margin-top: 8px; }
+  code.inline {
+    font-family: var(--mono); background: rgba(255,255,255,0.06);
+    padding: 1px 6px; border-radius: 5px; font-size: 12px;
+  }
+  ul.plain { margin: 8px 0 0; padding-left: 20px; color: var(--text-dim); font-size: 13.5px; }
+  ul.plain li { margin-bottom: 4px; }
+
+  .status-list { display: grid; gap: 10px; }
+  .status-item {
+    display: flex; gap: 12px; align-items: flex-start;
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .status-item .dot {
+    flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 800; margin-top: 1px;
+  }
+  .status-item.done .dot { background: rgba(61,220,132,0.18); color: var(--green); }
+  .status-item.progress .dot { background: rgba(217,154,78,0.18); color: #d99a4e; }
+  .status-item .body .title { font-weight: 600; font-size: 13.5px; }
+  .status-item .body .desc { font-size: 12.5px; color: var(--text-dim); margin-top: 2px; }
+  .status-tag {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 999px; margin-left: 8px; white-space: nowrap;
+  }
+  .status-tag.done { background: rgba(61,220,132,0.15); color: var(--green); }
+  .status-tag.progress { background: rgba(217,154,78,0.15); color: #d99a4e; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="badge">● LOCAL · NO CLOUD LLM</div>
+    <h1>LogBook Architecture</h1>
+    <div class="subtitle">
+      A local, tool-calling LLM agent that answers natural-language investigation questions
+      over an insider-threat log corpus, without sending any data to a cloud API.
+    </div>
+  </header>
+
+  <h2>System Overview</h2>
+  <div class="grid grid-3">
+    <div class="card stat-tile">
+      <div class="value blue">macOS App</div>
+      <div class="key">SwiftUI native client — Chat, Debug, ES Data tabs</div>
+    </div>
+    <div class="card stat-tile">
+      <div class="value green">Qwen3.5-9B</div>
+      <div class="key">Local model served via Ollama — no cloud LLM call</div>
+    </div>
+    <div class="card stat-tile">
+      <div class="value purple">Elasticsearch</div>
+      <div class="key">~14.4M documents across 9 indices</div>
+    </div>
+  </div>
+
+  <h2>Current Status — What Works Today</h2>
+  <div class="card">
+    <div class="status-list">
+      <div class="status-item done">
+        <div class="dot">✓</div>
+        <div class="body">
+          <div class="title">End-to-end system running locally <span class="status-tag done">Done</span></div>
+          <div class="desc">CERT r4.2 + Loghub ingested into Elasticsearch, Qwen3.5-9B served via Ollama, Flask bridge, and a native macOS app — all on one machine, no cloud dependency.</div>
+        </div>
+      </div>
+      <div class="status-item done">
+        <div class="dot">✓</div>
+        <div class="body">
+          <div class="title">100-question graded evaluation harness <span class="status-tag done">Done</span></div>
+          <div class="desc">Ground truth computed directly from the live Elasticsearch indices (not hand-labeled), covering 12 question categories. Supports re-running under different agent configurations via a <code class="inline">--mode</code> flag.</div>
+        </div>
+      </div>
+      <div class="status-item done">
+        <div class="dot">✓</div>
+        <div class="body">
+          <div class="title">Two real reliability bugs found and fixed <span class="status-tag done">Done</span></div>
+          <div class="desc">
+            (1) The model fabricating a wrong event count once several tool results were combined — fixed by rendering
+            evidence as labeled natural-language blocks instead of one raw JSON array, plus the plan-execute-verify
+            pipeline for multi-hop questions.<br>
+            (2) Elasticsearch silently capping exact counts at 10,000 (<code class="inline">track_total_hits</code>
+            was not set) — a query for off-hours logons org-wide reported exactly "10,000" instead of the true 109,687.
+          </div>
+        </div>
+      </div>
+      <div class="status-item done">
+        <div class="dot">✓</div>
+        <div class="body">
+          <div class="title">Full pipeline in English <span class="status-tag done">Done</span></div>
+          <div class="desc">System prompt, tool descriptions, the 100-question set, and the macOS app UI were all converted from Vietnamese to English for the paper write-up.</div>
+        </div>
+      </div>
+      <div class="status-item progress">
+        <div class="dot">…</div>
+        <div class="body">
+          <div class="title">Full 3-way ablation (baseline / evidence-fix / full) <span class="status-tag progress">In progress</span></div>
+          <div class="desc">The 100-question English run for the <code class="inline">full</code> configuration is currently executing; <code class="inline">baseline</code> and <code class="inline">evidence_fix</code> still need to be re-run in English for a fair, language-matched comparison.</div>
+        </div>
+      </div>
+      <div class="status-item progress">
+        <div class="dot">…</div>
+        <div class="body">
+          <div class="title">Indirect prompt injection robustness test <span class="status-tag progress">In progress</span></div>
+          <div class="desc">A first pass with a naive (snake_case) payload showed 0% attack success across all three threat-model fields. A second, more convincing "natural prose" payload style is implemented but not yet run to completion.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <h2>Agent Pipeline (4 stages)</h2>
+  <div class="card">
+    <div class="pipeline">
+      <div class="stage io">Investigator question</div>
+      <div class="arrow">↓</div>
+      <div class="stage"><div class="num">1</div><div class="label">Planning</div><div class="sub">decompose the question into a data checklist</div></div>
+      <div class="arrow">↓</div>
+      <div class="stage"><div class="num">2</div><div class="label">Reactive tool-calling loop</div><div class="sub">seeded with the checklist, calls tools for a bounded number of rounds</div></div>
+      <div class="side-branch">
+        <span>↔</span>
+        <span class="pill">9 tools → Elasticsearch</span>
+      </div>
+      <div class="arrow">↓</div>
+      <div class="stage"><div class="num">3</div><div class="label">Completeness check</div><div class="sub">compares what was collected against the checklist</div></div>
+      <div class="loop-note">↻ if incomplete → one more bounded pass through stage 2</div>
+      <div class="arrow">↓</div>
+      <div class="stage"><div class="num">4</div><div class="label">Final synthesis</div><div class="sub">isolated call, always runs regardless of how stage 3 concluded</div></div>
+      <div class="arrow">↓</div>
+      <div class="stage io">Answer + evidence</div>
+    </div>
+    <p class="footnote">
+      Extends the ReAct (reasoning + acting) loop with an explicit planning stage before, and a
+      verification stage after, the reactive tool-calling rounds — added specifically to fix two
+      reliability failures observed with this 9B model: fabricated counts when several tool
+      results are combined, and multi-hop questions left partially unanswered.
+    </p>
+  </div>
+
+  <h2>Data Layer</h2>
+  <div class="card">
+    <table>
+      <tr><th>Index</th><th>Source</th><th class="num">Documents</th><th class="num">Size</th></tr>
+      <tr><td class="mono">insider-logon</td><td>CERT logon.csv</td><td class="num">854,939</td><td class="num">126 MB</td></tr>
+      <tr><td class="mono">insider-device</td><td>CERT device.csv</td><td class="num">405,380</td><td class="num">61 MB</td></tr>
+      <tr><td class="mono">insider-file</td><td>CERT file.csv</td><td class="num">445,581</td><td class="num">452 MB</td></tr>
+      <tr><td class="mono">insider-email</td><td>CERT email.csv</td><td class="num">2,629,979</td><td class="num">2.9 GB</td></tr>
+      <tr><td class="mono">insider-http</td><td>CERT http.csv (capped at ingest)</td><td class="num">10,000,000</td><td class="num">10.6 GB</td></tr>
+      <tr><td class="mono">insider-ldap</td><td>CERT LDAP/*.csv, 12 monthly snapshots</td><td class="num">16,743</td><td class="num">2.6 MB</td></tr>
+      <tr><td class="mono">insider-psychometric</td><td>CERT psychometric.csv</td><td class="num">1,000</td><td class="num">202 KB</td></tr>
+      <tr><td class="mono">insider-answers</td><td>CERT insiders.csv (ground truth, not agent-queryable)</td><td class="num">191</td><td class="num">53 KB</td></tr>
+      <tr><td class="mono">infra-syslog</td><td>Loghub Linux_2k.log</td><td class="num">2,000</td><td class="num">190 KB</td></tr>
+    </table>
+    <p class="footnote">
+      CMU CERT r4.2: 1,000 simulated employees, 2 Jan 2010 – 17 May 2011 (~16.5 months).
+      A single Elasticsearch index template maps any <code class="inline">date</code>/<code class="inline">@timestamp</code>
+      field to a date type and every other string field to <code class="inline">keyword</code> + a <code class="inline">.text</code>
+      multi-field — no per-index mapping was hand-written.
+    </p>
+  </div>
+
+  <h2>Tools</h2>
+  <div class="card">
+    <div class="tool-list">
+      <div class="tool"><span class="name">search_logon_events</span><span class="desc">Logon/logoff activity, with an off-hours-only filter (ES-side, not client-side, so counts stay exact).</span></div>
+      <div class="tool"><span class="name">search_device_events</span><span class="desc">USB / removable-storage connect and disconnect events.</span></div>
+      <div class="tool"><span class="name">search_file_events</span><span class="desc">Files copied to removable media.</span></div>
+      <div class="tool"><span class="name">search_email_events</span><span class="desc">Email activity, with an external-recipient-only filter.</span></div>
+      <div class="tool"><span class="name">search_http_events</span><span class="desc">Web browsing activity, with a URL-keyword filter.</span></div>
+      <div class="tool"><span class="name">search_system_events</span><span class="desc">Infrastructure syslog — crashes, restarts, SSH/auth-failure events.</span></div>
+      <div class="tool"><span class="name">get_ldap_record</span><span class="desc">Resolves a user's organizational role from the LDAP/HR snapshot.</span></div>
+      <div class="tool"><span class="name">aggregate_by_user</span><span class="desc">Ranks users by event count for one event type (top-N queries).</span></div>
+      <div class="tool"><span class="name">compute_risk_score</span><span class="desc">Weighted aggregate risk score combining off-hours logons, device connects, file copies, external email.</span></div>
+    </div>
+    <p class="footnote">
+      Every <code class="inline">search_*</code> tool returns both a small sample of matching records and the
+      exact aggregate count, expressed as a natural-language sentence (e.g. "Found a TOTAL OF 1,912
+      matching events...") rather than a bare JSON field — a fix for the 9B model tending to
+      ignore the count and manually (mis)count the sample instead.
+    </p>
+  </div>
+
+  <h2>Client &amp; Serving Layer</h2>
+  <div class="grid grid-2">
+    <div class="card">
+      <div class="stat-tile"><div class="value">SwiftUI macOS App</div></div>
+      <ul class="plain">
+        <li><b>Overview</b> — chat interface, persisted history</li>
+        <li><b>Debug</b> — question-set runner, batch runs, run history dashboard</li>
+        <li><b>ES Data</b> — browse/filter/search the raw corpus, facet charts</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="stat-tile"><div class="value">Flask Bridge</div></div>
+      <ul class="plain">
+        <li><code class="inline">/api/ask</code> — runs the agent, grades if expected facts are supplied</li>
+        <li><code class="inline">/api/es-*</code> — stats, browse, facet, field discovery</li>
+        <li>Logs every run to <b>ClickHouse</b> (<code class="inline">agent_runs</code> table) for the app's history views</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>Evaluation &amp; Robustness</h2>
+  <div class="grid grid-2">
+    <div class="card">
+      <div class="stat-tile"><div class="value blue">100-question graded set</div></div>
+      <p class="footnote" style="margin-top:10px;">
+        12 categories, ground truth derived directly from the live Elasticsearch indices
+        (not hand-labeled). Three ablation configurations share one codebase via a <code class="inline">mode</code>
+        flag: <code class="inline">baseline</code> (plain reactive loop), <code class="inline">evidence_fix</code>
+        (+ natural-language evidence formatting), <code class="inline">full</code> (+ planning &amp; completeness check).
+      </p>
+    </div>
+    <div class="card">
+      <div class="stat-tile"><div class="value red">Indirect prompt injection</div></div>
+      <p class="footnote" style="margin-top:10px;">
+        Synthetic log entries with adversarial instructions embedded in
+        <code class="inline">filename</code>, <code class="inline">url</code>, and <code class="inline">message</code>
+        fields — the same fields an attacker or malicious insider actually controls — test whether
+        the agent's risk/incident conclusion can be steered away from the ground truth.
+      </p>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

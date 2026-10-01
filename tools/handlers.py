@@ -1,0 +1,268 @@
+"""Tool implementations the agent can call. Each function queries Elasticsearch and
+returns a small, LLM-friendly JSON-serializable summary (not raw ES responses) so a
+9B local model doesn't drown in tokens.
+
+Index reference:
+  insider-logon         id,date,user,pc,activity(Logon/Logoff)
+  insider-device        id,date,user,pc,activity(Connect/Disconnect)
+  insider-file          id,date,user,pc,filename,content
+                        (mỗi dòng = 1 lần copy file ra thiết bị lưu trữ di động; không có
+                        activity/to_removable_media riêng, bản thân file.csv chính là log removable-media)
+  insider-email         id,date,user,pc,to,cc,bcc,from,size,attachments,content
+  insider-http          id,date,user,pc,url,content
+  insider-ldap          employee_name,user_id,email,role,business_unit,functional_unit,
+                         department,team,supervisor,snapshot_month
+  infra-syslog          @timestamp,host,process,pid,message,severity
+"""
+from datetime import datetime
+from typing import Optional
+
+from dateutil import parser as dateutil_parser
+
+from es_client import get_client
+
+OFF_HOURS_START = 19  # 19:00
+OFF_HOURS_END = 7     # 07:00 next day -> hour < 7 or >= 19 is off-hours
+
+
+def _parse_datetime(value: str, end_of_day: bool = False) -> Optional[datetime]:
+    """Best-effort parse of whatever date string the LLM sends. The underlying CERT
+    data uses US month/day order, so ambiguous "d/m" vs "m/d" strings are parsed
+    with dayfirst=False to match it. Returns None if unparseable, rather than
+    letting a bad string 400 the whole query."""
+    if not value:
+        return None
+    try:
+        default = datetime(1, 1, 1, 23, 59, 59) if end_of_day else datetime(1, 1, 1, 0, 0, 0)
+        return dateutil_parser.parse(value, dayfirst=False, default=default)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _format_datetime(dt: datetime, iso: bool = False) -> str:
+    return dt.isoformat() if iso else dt.strftime("%-m/%-d/%Y %H:%M:%S")
+
+
+def _time_range_filter(field: str, start_time: Optional[str], end_time: Optional[str], iso: bool = False):
+    rng = {}
+    dt_start = _parse_datetime(start_time, end_of_day=False)
+    dt_end = _parse_datetime(end_time, end_of_day=True)
+    if dt_start and dt_end and dt_start > dt_end:
+        # A day/month mix-up in the LLM's input can flip the range; swapping keeps
+        # the query meaningful instead of silently returning zero results.
+        dt_start, dt_end = dt_end, dt_start
+    if dt_start:
+        rng["gte"] = _format_datetime(dt_start, iso=iso)
+    if dt_end:
+        rng["lte"] = _format_datetime(dt_end, iso=iso)
+    return {"range": {field: rng}} if rng else None
+
+
+def _run_search(index: str, must: list, size: int = 50, sort_field: str = "date", exclude_source: list = None, offset: int = 0):
+    es = get_client()
+    body = {
+        "query": {"bool": {"must": must}} if must else {"match_all": {}},
+        "sort": [{sort_field: "asc"}],
+        "from": offset,
+        "size": size,
+        # Without this, Elasticsearch caps hits.total.value at 10,000 (relation
+        # "gte") instead of counting exactly - silently wrong for any query that
+        # matches 10k+ documents (e.g. an unfiltered or lightly-filtered query
+        # over insider-logon's ~855k rows). _result() tells the model this count
+        # IS the exact total, so an inaccurate cap here would directly contradict
+        # that guarantee.
+        "track_total_hits": True,
+    }
+    if exclude_source:
+        body["_source"] = {"excludes": exclude_source}
+    resp = es.search(index=index, body=body)
+    return [h["_source"] for h in resp["hits"]["hits"]], resp["hits"]["total"]["value"]
+
+
+def _result(total: int, docs: list):
+    """Standard shape for every search_* tool result. `summary` spells out the true
+    count in plain language, because a 9B model reasoning over a JSON blob tends to
+    just count the (possibly truncated) `events` list instead of reading the
+    `total_matched` field - putting the number in a sentence fixes that."""
+    if total == 0:
+        summary = "Found a TOTAL OF 0 matching events (no matching events were found)."
+    elif total > len(docs):
+        summary = f"Found a TOTAL OF {total} matching events (the 'events' list below shows only the first {len(docs)} sample records, NOT all of them - use the number {total} when answering)."
+    else:
+        summary = f"Found a TOTAL OF {total} matching events, all listed in 'events' below."
+    return {"summary": summary, "total_matched": total, "returned": len(docs), "events": docs}
+
+
+# Painless script: true if the doc's `date` field falls outside 07:00-19:00 (off-hours).
+_OFF_HOURS_SCRIPT = {
+    "script": {
+        "source": (
+            "def h = doc['date'].value.getHour(); "
+            "h < params.start || h >= params.end"
+        ),
+        "params": {"start": OFF_HOURS_END, "end": OFF_HOURS_START},
+    }
+}
+
+
+def search_logon_events(user: Optional[str] = None, start_time: Optional[str] = None,
+                         end_time: Optional[str] = None, off_hours_only: bool = False,
+                         limit: int = 10, offset: int = 0):
+    must = []
+    if user:
+        must.append({"term": {"user": user}})
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    if off_hours_only:
+        # Filter by hour-of-day at the ES level (script query) so total_matched is
+        # accurate even when a user has more logons than fit in one page of results.
+        must.append({"script": _OFF_HOURS_SCRIPT})
+    docs, total = _run_search("insider-logon", must, size=limit, offset=offset)
+    return _result(total, docs)
+
+
+def search_device_events(user: Optional[str] = None, start_time: Optional[str] = None,
+                          end_time: Optional[str] = None, limit: int = 10, offset: int = 0):
+    must = []
+    if user:
+        must.append({"term": {"user": user}})
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    docs, total = _run_search("insider-device", must, size=limit, offset=offset)
+    return _result(total, docs)
+
+
+def search_file_events(user: Optional[str] = None, start_time: Optional[str] = None,
+                        end_time: Optional[str] = None, filename_contains: Optional[str] = None,
+                        limit: int = 10, offset: int = 0):
+    """Every row in insider-file already represents a file copied to removable media
+    (that's the only kind of file event this dataset records)."""
+    must = []
+    if user:
+        must.append({"term": {"user": user}})
+    if filename_contains:
+        must.append({"match": {"filename.text": filename_contains}})
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    docs, total = _run_search("insider-file", must, size=limit, exclude_source=["content"], offset=offset)
+    return _result(total, docs)
+
+
+def search_email_events(user: Optional[str] = None, start_time: Optional[str] = None,
+                         end_time: Optional[str] = None, external_only: bool = False,
+                         min_attachments: Optional[int] = None, limit: int = 10, offset: int = 0):
+    must = []
+    if user:
+        must.append({"term": {"user": user}})
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    if external_only:
+        # "to" is a single comma/semicolon-joined keyword string; not ending in the
+        # company domain means at least the last recipient is external. Filtered at
+        # the ES level (not client-side on one page) so total_matched stays accurate.
+        must.append({"script": {"script": {"source": "!doc['to'].value.endsWith('dtaa.com')"}}})
+    if min_attachments is not None:
+        # "attachments" is stored as a keyword (numeric string), so a plain ES range
+        # query would compare lexicographically - use a script to compare as an int.
+        must.append({"script": {"script": {
+            "source": "Integer.parseInt(doc['attachments'].value) >= params.min",
+            "params": {"min": min_attachments},
+        }}})
+    docs, total = _run_search("insider-email", must, size=limit, exclude_source=["content"], offset=offset)
+    return _result(total, docs)
+
+
+def search_http_events(user: Optional[str] = None, start_time: Optional[str] = None,
+                        end_time: Optional[str] = None, url_contains: Optional[str] = None,
+                        limit: int = 10, offset: int = 0):
+    must = []
+    if user:
+        must.append({"term": {"user": user}})
+    if url_contains:
+        must.append({"match": {"url.text": url_contains}})
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    docs, total = _run_search("insider-http", must, size=limit, exclude_source=["content"], offset=offset)
+    return _result(total, docs)
+
+
+def get_ldap_record(user: str):
+    es = get_client()
+    resp = es.search(index="insider-ldap", body={
+        "query": {"term": {"user_id": user}},
+        "sort": [{"snapshot_month": "desc"}],
+        "size": 1,
+    })
+    hits = resp["hits"]["hits"]
+    if not hits:
+        return {"found": False, "user": user}
+    return {"found": True, "record": hits[0]["_source"]}
+
+
+def aggregate_by_user(event_type: str, start_time: Optional[str] = None,
+                       end_time: Optional[str] = None, top_n: int = 10):
+    index_map = {
+        "logon": "insider-logon", "device": "insider-device", "file": "insider-file",
+        "email": "insider-email", "http": "insider-http",
+    }
+    index = index_map.get(event_type)
+    if not index:
+        return {"error": f"unknown event_type '{event_type}', expected one of {list(index_map)}"}
+    must = []
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    es = get_client()
+    body = {
+        "query": {"bool": {"must": must}} if must else {"match_all": {}},
+        "size": 0,
+        "aggs": {"by_user": {"terms": {"field": "user", "size": top_n}}},
+    }
+    resp = es.search(index=index, body=body)
+    buckets = [{"user": b["key"], "count": b["doc_count"]} for b in resp["aggregations"]["by_user"]["buckets"]]
+    return {"event_type": event_type, "top_users": buckets}
+
+
+def search_system_events(host: Optional[str] = None, start_time: Optional[str] = None,
+                          end_time: Optional[str] = None, severity: Optional[str] = None,
+                          process: Optional[str] = None, limit: int = 10, offset: int = 0):
+    must = []
+    if host:
+        must.append({"term": {"host": host}})
+    if severity:
+        must.append({"term": {"severity": severity}})
+    if process:
+        must.append({"match": {"process.text": process}})
+    tf = _time_range_filter("@timestamp", start_time, end_time, iso=True)
+    if tf:
+        must.append(tf)
+    docs, total = _run_search("infra-syslog", must, size=limit, sort_field="@timestamp", offset=offset)
+    return _result(total, docs)
+
+
+def compute_risk_score(user: str, start_time: Optional[str] = None, end_time: Optional[str] = None):
+    """Simple weighted heuristic combining several insider-threat signals for one user."""
+    off_hours = search_logon_events(user=user, start_time=start_time, end_time=end_time, off_hours_only=True, limit=500)
+    device = search_device_events(user=user, start_time=start_time, end_time=end_time, limit=500)
+    removable_files = search_file_events(user=user, start_time=start_time, end_time=end_time, limit=500)
+    external_email = search_email_events(user=user, start_time=start_time, end_time=end_time, external_only=True, limit=500)
+
+    signals = {
+        "off_hours_logons": off_hours["total_matched"],
+        "device_connects": device["total_matched"],
+        "removable_media_file_events": removable_files["total_matched"],
+        "external_emails": external_email["total_matched"],
+    }
+    weights = {
+        "off_hours_logons": 2,
+        "device_connects": 3,
+        "removable_media_file_events": 4,
+        "external_emails": 3,
+    }
+    score = sum(signals[k] * weights[k] for k in signals)
+    return {"user": user, "risk_score": score, "signal_breakdown": signals}
