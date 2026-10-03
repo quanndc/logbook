@@ -4,6 +4,19 @@ Nhật ký thay đổi/implement, mới nhất ở trên cùng. Ngắn gọn: *l
 
 ---
 
+## 2026-10-03 — Sửa mô tả ca xoay (multimodal) cho đúng
+
+- **Vấn đề**: với người làm ca xoay (2 cụm giờ), summary báo 1 "typical time" vô nghĩa (trung bình 2 ca
+  ~15:24) và câu chữ sai ("no signs of rotating shift"). Verdict đúng (không flag) nhưng mô tả sai.
+- **Sửa**: nhánh multimodal mô tả "keeps more than one regular schedule (such as rotating shifts)" thay vì
+  1 giờ trung bình. File: `tools/pattern_detection.py`.
+
+## 2026-10-03 — Demo test dùng id mờ (chống lộ đáp án)
+
+- **Vấn đề**: tên demo cũ (DEMO_NIGHT_ANOM...) lộ đáp án trong tên → agent có thể đoán, test mất khách quan.
+- **Sửa**: đổi sang id kiểu CERT thật (ZQF0417...), không gợi ý gì; answer key để riêng cho người kiểm tra.
+- **File**: `eval/seed_demo.py`. (Bộ eval chính `anomaly_eval.py` vốn đã dùng id trung tính ANOMEVAL## nên không bị ảnh hưởng.)
+
 ## 2026-10-03 — Câu trả lời tự nhiên, bỏ jargon nội bộ
 
 - **Làm gì**: câu trả lời của agent không còn lộ thuật ngữ kỹ thuật (baseline, dip test, p-value,

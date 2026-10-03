@@ -172,18 +172,23 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
     parts = []
     for gname, gr in group_results.items():
         label = (gname.lower() if has_groups else "activity")
+        # Multimodal = the user keeps MORE THAN ONE regular schedule (e.g. rotating
+        # shifts). A single "typical time" would be a meaningless average of the two,
+        # so phrase it as multiple routines rather than one.
+        multi = not gr.get("unimodal", True)
+        routine = (f"more than one regular {label} schedule (such as rotating shifts)" if multi
+                   else f"a regular {label} time around {gr['typical_time']}")
         if gr["method"] == "insufficient_data":
             parts.append(f"Not enough {label} events ({gr['n']}) to tell what is normal for this user.")
         elif gr["outliers"]:
             ev = "; ".join(f"{d} at {t}" for d, t in (_date_time(o["date"]) for o in gr["outliers"][:5]))
-            usual = gr["typical_time"]
             n_out = len(gr["outliers"])
             parts.append(
-                f"This user's {label}s almost always happen around {usual}. "
-                f"{n_out} {label}{'s' if n_out > 1 else ''} did not fit that routine: {ev}."
+                f"This user normally keeps {routine}. "
+                f"{n_out} {label}{'s' if n_out > 1 else ''} did not fit that: {ev}."
             )
         else:
-            parts.append(f"The user's {label}s are consistent (around {gr['typical_time']}), with nothing out of the ordinary.")
+            parts.append(f"This user keeps {routine}, and every {label} fits it - nothing out of the ordinary.")
 
     return {
         "analysis": "time_of_day",
