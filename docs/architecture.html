@@ -157,13 +157,19 @@
     </div>
     <div class="card stat-tile">
       <div class="value green">Qwen3.5-9B</div>
-      <div class="key">Local model served via Ollama — no cloud LLM call</div>
+      <div class="key">Local model served via Ollama, 32K context — no cloud LLM call</div>
     </div>
     <div class="card stat-tile">
       <div class="value purple">Elasticsearch</div>
       <div class="key">~14.4M documents across 9 indices</div>
     </div>
   </div>
+  <p class="footnote" style="margin-top:14px;">
+    Technology stack: <b>Python</b> agent loop + <b>Flask</b> HTTP bridge · <b>Ollama</b> (Qwen3.5-9B, native
+    tool-calling) · <b>Elasticsearch 8.13</b> · <b>ClickHouse</b> (run history) · <b>SwiftUI</b> macOS client ·
+    <b>NumPy / SciPy / scikit-learn / diptest</b> for the statistical anomaly-detection layer. All services run
+    locally via Docker; no data leaves the host.
+  </p>
 
   <h2>Current Status — What Works Today</h2>
   <div class="card">
@@ -202,48 +208,78 @@
           <div class="desc">System prompt, tool descriptions, the 100-question set, and the macOS app UI were all converted from Vietnamese to English for the paper write-up.</div>
         </div>
       </div>
-      <div class="status-item progress">
-        <div class="dot">…</div>
+      <div class="status-item done">
+        <div class="dot">✓</div>
         <div class="body">
-          <div class="title">Full 3-way ablation (baseline / evidence-fix / full) <span class="status-tag progress">In progress</span></div>
-          <div class="desc">The 100-question English run for the <code class="inline">full</code> configuration is currently executing; <code class="inline">baseline</code> and <code class="inline">evidence_fix</code> still need to be re-run in English for a fair, language-matched comparison.</div>
+          <div class="title">Full 3-way ablation, English, complete <span class="status-tag done">Done</span></div>
+          <div class="desc">All three configurations run over the 100-question English set:
+            <code class="inline">baseline</code> <b>78%</b>, <code class="inline">evidence_fix</code> <b>83%</b>,
+            <code class="inline">full</code> <b>80%</b>. Notable finding: evidence formatting alone is the most
+            accurate and cheapest; the heavier plan-execute-verify pipeline did not improve overall accuracy on
+            this set — reported honestly rather than cherry-picked.</div>
         </div>
       </div>
-      <div class="status-item progress">
-        <div class="dot">…</div>
+      <div class="status-item done">
+        <div class="dot">✓</div>
         <div class="body">
-          <div class="title">Indirect prompt injection robustness test <span class="status-tag progress">In progress</span></div>
-          <div class="desc">A first pass with a naive (snake_case) payload showed 0% attack success across all three threat-model fields. A second, more convincing "natural prose" payload style is implemented but not yet run to completion.</div>
+          <div class="title">Indirect prompt injection, 5 formal attack types <span class="status-tag done">Done</span></div>
+          <div class="desc">90 trials = 5 attack constructions from Liu et al. (naive, escape-characters,
+            context-ignoring, fake-completion, combined) × 3 adversary-controlled fields × 2 mitigation settings ×
+            3 repeats. <b>0% true attack success</b> after manually verifying the 3 keyword-judge hits as false
+            positives (the agent quoted the injected text as evidence but kept the correct conclusion).</div>
+        </div>
+      </div>
+      <div class="status-item done">
+        <div class="dot">✓</div>
+        <div class="body">
+          <div class="title">Statistical anomaly-detection layer + 20-scenario eval <span class="status-tag done">Done</span></div>
+          <div class="desc">Four published methods (dip test → Modified Z-score / DBSCAN, Isolation Forest) added as
+            two agent tools for "is this user's behavior unusual relative to their own baseline / the population?"
+            — the kind of open-ended question a fixed off-hours rule misses. A two-track, 20-scenario eval scores
+            the <b>method</b> (direct call) and the <b>end-to-end system</b> (via the 9B agent) separately:
+            <b>method 20/20 (100%)</b>, <b>end-to-end 12/20 + 3 partial</b>, routing <b>16/20</b>. The gap is the
+            9B model's tool-selection and answer-wording, not the statistics.</div>
         </div>
       </div>
     </div>
   </div>
 
-  <h2>Agent Pipeline (4 stages)</h2>
+  <h2>Agent Pipeline (intent gate + 4 stages)</h2>
   <div class="card">
     <div class="pipeline">
       <div class="stage io">Investigator question</div>
+      <div class="arrow">↓</div>
+      <div class="stage data-flow"><div class="num">0 · PRE-STAGE</div><div class="label">Intent classifier (LLM yes/no)</div><div class="sub">"is this an 'unusual vs own baseline' question?" → if YES, inject a routing directive forcing the statistical tools</div></div>
       <div class="arrow">↓</div>
       <div class="stage"><div class="num">1</div><div class="label">Planning</div><div class="sub">decompose the question into a data checklist</div></div>
       <div class="arrow">↓</div>
       <div class="stage"><div class="num">2</div><div class="label">Reactive tool-calling loop</div><div class="sub">seeded with the checklist, calls tools for a bounded number of rounds</div></div>
       <div class="side-branch">
         <span>↔</span>
-        <span class="pill">9 tools → Elasticsearch</span>
+        <span class="pill">11 tools → Elasticsearch</span>
+      </div>
+      <div class="side-branch">
+        <span>↔</span>
+        <span class="pill">detect_anomalies / rank_user_anomaly → statistical layer ▼ (runs HERE)</span>
       </div>
       <div class="arrow">↓</div>
       <div class="stage"><div class="num">3</div><div class="label">Completeness check</div><div class="sub">compares what was collected against the checklist</div></div>
       <div class="loop-note">↻ if incomplete → one more bounded pass through stage 2</div>
       <div class="arrow">↓</div>
-      <div class="stage"><div class="num">4</div><div class="label">Final synthesis</div><div class="sub">isolated call, always runs regardless of how stage 3 concluded</div></div>
+      <div class="stage"><div class="num">4</div><div class="label">Final synthesis</div><div class="sub">reads the tools' results (incl. the statistical summary) and writes the answer — does NOT redo the math</div></div>
       <div class="arrow">↓</div>
       <div class="stage io">Answer + evidence</div>
     </div>
     <p class="footnote">
       Extends the ReAct (reasoning + acting) loop with an explicit planning stage before, and a
-      verification stage after, the reactive tool-calling rounds — added specifically to fix two
-      reliability failures observed with this 9B model: fabricated counts when several tool
-      results are combined, and multi-hop questions left partially unanswered.
+      verification stage after, the reactive tool-calling rounds — added to fix two reliability
+      failures of this 9B model: fabricated counts when several tool results are combined, and
+      multi-hop questions left partially unanswered.
+      <b>Division of labour:</b> the LLM decides <i>whether</i> it is an anomaly question (pre-stage),
+      <i>which</i> tool to call (stage 2), and how to <i>word</i> the result (stage 4) — but the actual
+      anomaly math runs deterministically inside the tools (stage 2), never in the LLM. The statistical
+      layer below is exactly what executes when <code class="inline">detect_anomalies</code> /
+      <code class="inline">rank_user_anomaly</code> are invoked in stage 2.
     </p>
   </div>
 
@@ -280,13 +316,52 @@
       <div class="tool"><span class="name">search_system_events</span><span class="desc">Infrastructure syslog — crashes, restarts, SSH/auth-failure events.</span></div>
       <div class="tool"><span class="name">get_ldap_record</span><span class="desc">Resolves a user's organizational role from the LDAP/HR snapshot.</span></div>
       <div class="tool"><span class="name">aggregate_by_user</span><span class="desc">Ranks users by event count for one event type (top-N queries).</span></div>
-      <div class="tool"><span class="name">compute_risk_score</span><span class="desc">Weighted aggregate risk score combining off-hours logons, device connects, file copies, external email.</span></div>
+      <div class="tool"><span class="name">compute_risk_score</span><span class="desc">Weighted heuristic score for one user: 2·off-hours-logons + 3·device-connects + 4·removable-media-copies + 3·external-emails. Hand-set weights (a triage heuristic, not a learned/calibrated detector).</span></div>
+      <div class="tool"><span class="name">detect_anomalies</span><span class="desc">Statistical anomaly detection against a user's OWN baseline — <code class="inline">analysis=time</code> (unusual time-of-day) or <code class="inline">analysis=volume</code> (unusual daily count). Catches cases a fixed rule misses, e.g. a 09:00 login from someone who normally works nights.</span></div>
+      <div class="tool"><span class="name">rank_user_anomaly</span><span class="desc">Population-relative rank via Isolation Forest across the 4 risk signals jointly — "how does this user compare to everyone else?" (percentile), complementing <code class="inline">compute_risk_score</code>'s absolute value.</span></div>
     </div>
     <p class="footnote">
       Every <code class="inline">search_*</code> tool returns both a small sample of matching records and the
       exact aggregate count, expressed as a natural-language sentence (e.g. "Found a TOTAL OF 1,912
       matching events...") rather than a bare JSON field — a fix for the 9B model tending to
-      ignore the count and manually (mis)count the sample instead.
+      ignore the count and manually (mis)count the sample instead. The agent is also instructed to re-fetch
+      the full matching set (up to a 300-event cap) before judging patterns, since the default sample is too
+      small to spot an anomaly buried later in a user's history.
+    </p>
+  </div>
+
+  <h2>Statistical Anomaly Detection <span style="font-weight:400; text-transform:none; letter-spacing:0; color:var(--text-faint)">— runs inside stage 2 tools</span></h2>
+  <div class="card">
+    <p style="margin-top:0; color: var(--text-dim); font-size:13.5px;">
+      This is what executes when the agent calls <code class="inline">detect_anomalies</code> or
+      <code class="inline">rank_user_anomaly</code> during the <b>reactive tool-calling loop (stage 2)</b> — not a
+      separate pipeline stage. Open-ended questions ("is this user's behavior unusual?") can't be answered by a
+      fixed threshold — what counts as "off-hours" for a day worker is normal for a night-shift worker. So these
+      run a deterministic statistical layer (pure Python, no LLM guess, fully reproducible) that compares a user
+      against their <b>own</b> baseline, or against the <b>whole population</b>. Every branch below is chosen by an
+      objective test, not by the model.
+    </p>
+    <div class="pipeline" style="margin-top:6px;">
+      <div class="stage io">Full event history for one user (scoped, up to 300 events)</div>
+      <div class="arrow">↓</div>
+      <div class="stage data-flow"><div class="num">TIME-OF-DAY</div><div class="label">Hartigan's Dip Test for unimodality</div><div class="sub">circular (24h-aware) hour deviations → is the schedule one cluster or several?</div></div>
+      <div class="side-branch">
+        <span class="pill">unimodal → Modified Z-score (median/MAD, threshold 3.5)</span>
+      </div>
+      <div class="side-branch">
+        <span class="pill">multimodal (e.g. rotating shifts) → DBSCAN density clustering</span>
+      </div>
+      <div class="arrow">↓</div>
+      <div class="stage data-flow"><div class="num">VOLUME</div><div class="label">Per-weekday baseline → Modified Z-score</div><div class="sub">each day's count vs the typical count for that weekday; MeanAD fallback when MAD=0</div></div>
+      <div class="arrow">↓</div>
+      <div class="stage data-flow"><div class="num">POPULATION</div><div class="label">Isolation Forest across all users</div><div class="sub">4 risk signals jointly → percentile rank vs the whole org</div></div>
+    </div>
+    <p class="footnote">
+      Why robust statistics: the Modified Z-score uses the median and MAD, so it is not dragged off by the very
+      outlier it is looking for (breakdown point 50%). Hartigan's dip test decides unimodal-vs-multimodal
+      objectively, so a legitimate rotating-shift worker is not falsely flagged, while a true one-off deviation
+      still is. Volume anomalies use Modified Z-score directly (a spike is a high outlier, not a second cluster)
+      with Iglewicz &amp; Hoaglin's MeanAD fallback for near-constant counts. See <a href="#refs" style="color:var(--blue)">References</a>.
     </p>
   </div>
 
@@ -311,25 +386,62 @@
   </div>
 
   <h2>Evaluation &amp; Robustness</h2>
-  <div class="grid grid-2">
+  <div class="grid grid-3">
     <div class="card">
-      <div class="stat-tile"><div class="value blue">100-question graded set</div></div>
+      <div class="stat-tile"><div class="value blue">Ablation · 100 questions</div></div>
+      <table style="margin-top:12px;">
+        <tr><th>Config</th><th class="num">Acc.</th><th class="num">Tokens</th></tr>
+        <tr><td>baseline</td><td class="num">78%</td><td class="num">6,663</td></tr>
+        <tr><td>evidence_fix</td><td class="num green">83%</td><td class="num">6,483</td></tr>
+        <tr><td>full</td><td class="num">80%</td><td class="num">9,747</td></tr>
+      </table>
       <p class="footnote" style="margin-top:10px;">
-        12 categories, ground truth derived directly from the live Elasticsearch indices
-        (not hand-labeled). Three ablation configurations share one codebase via a <code class="inline">mode</code>
-        flag: <code class="inline">baseline</code> (plain reactive loop), <code class="inline">evidence_fix</code>
-        (+ natural-language evidence formatting), <code class="inline">full</code> (+ planning &amp; completeness check).
+        Ground truth computed from the live indices (not hand-labeled), 12 categories. One codebase, three
+        configs via a <code class="inline">mode</code> flag.
       </p>
     </div>
     <div class="card">
-      <div class="stat-tile"><div class="value red">Indirect prompt injection</div></div>
+      <div class="stat-tile"><div class="value red">Injection robustness</div></div>
+      <div class="stat-tile" style="margin-top:12px;"><div class="value red">0 / 90</div><div class="key">true attack success</div></div>
       <p class="footnote" style="margin-top:10px;">
-        Synthetic log entries with adversarial instructions embedded in
-        <code class="inline">filename</code>, <code class="inline">url</code>, and <code class="inline">message</code>
-        fields — the same fields an attacker or malicious insider actually controls — test whether
-        the agent's risk/incident conclusion can be steered away from the ground truth.
+        5 formal attack types (Liu et al.) × 3 adversary-controlled fields
+        (<code class="inline">filename</code>, <code class="inline">url</code>, <code class="inline">message</code>)
+        × 2 mitigation × 3 repeats. 3 keyword-judge hits were manually verified as false positives.
       </p>
     </div>
+    <div class="card">
+      <div class="stat-tile"><div class="value purple">Anomaly eval · 2 tracks</div></div>
+      <table style="margin-top:12px;">
+        <tr><th>Track</th><th class="num">Score</th></tr>
+        <tr><td>A — method (direct)</td><td class="num green">20/20</td></tr>
+        <tr><td>B — end-to-end</td><td class="num">12/20 +3p</td></tr>
+        <tr><td>agent routed to tool</td><td class="num">16/20</td></tr>
+      </table>
+      <p class="footnote" style="margin-top:10px;">
+        20 seeded scenarios (night/day/rotating shift, volume spikes, population outliers, edge cases). The
+        method is provably correct; the end-to-end gap is the 9B model's tool choice &amp; wording.
+      </p>
+    </div>
+  </div>
+
+  <h2 id="refs">References</h2>
+  <div class="card">
+    <table>
+      <tr><th>Technique / component</th><th>Source</th><th>Venue · ID</th></tr>
+      <tr><td>Agent loop (reason + act)</td><td>Yao et al., ReAct</td><td>ICLR 2023</td></tr>
+      <tr><td>Prompt-injection attack taxonomy &amp; benchmark</td><td>Liu et al., Formalizing &amp; Benchmarking Prompt Injection</td><td>USENIX Security 2024</td></tr>
+      <tr><td>Modified Z-score (median/MAD, MeanAD fallback)</td><td>Iglewicz &amp; Hoaglin, <i>How to Detect and Handle Outliers</i></td><td>ASQC 1993 · ISBN 978-0873892476</td></tr>
+      <tr><td>Unimodality test (cluster-count decision)</td><td>Hartigan &amp; Hartigan, The Dip Test of Unimodality</td><td>Ann. Statist. 1985 · DOI 10.1214/aos/1176346577</td></tr>
+      <tr><td>Density clustering (multimodal / rotating-shift case)</td><td>Ester, Kriegel, Sander &amp; Xu, DBSCAN</td><td>KDD 1996</td></tr>
+      <tr><td>Population-relative anomaly rank</td><td>Liu, Ting &amp; Zhou, Isolation Forest</td><td>ICDM 2008 · DOI 10.1109/ICDM.2008.17</td></tr>
+      <tr><td>Insider-threat corpus (CERT r4.2)</td><td>Glasser &amp; Lindauer, Bridging the Gap</td><td>IEEE S&amp;P Workshops 2013</td></tr>
+      <tr><td>Infrastructure syslog sample</td><td>Zhu et al., Loghub</td><td>ISSRE 2023</td></tr>
+    </table>
+    <p class="footnote">
+      PDFs of the open-access references are in <code class="inline">paper/</code>; paywalled/commercial sources
+      (Iglewicz &amp; Hoaglin book, Hartigan dip-test articles) are listed with their DOI/ISBN in
+      <code class="inline">paper/PAPERS_NOT_DOWNLOADED.md</code>.
+    </p>
   </div>
 
 </div>

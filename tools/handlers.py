@@ -19,7 +19,14 @@ from typing import Optional
 
 from dateutil import parser as dateutil_parser
 
+import pattern_detection as PD
 from es_client import get_client
+
+_EVENT_TYPE_INDEX = {
+    "logon": "insider-logon", "device": "insider-device", "file": "insider-file",
+    "email": "insider-email", "http": "insider-http",
+}
+_EVENT_TYPE_SORT = {"logon": "date", "device": "date", "file": "date", "email": "date", "http": "date"}
 
 OFF_HOURS_START = 19  # 19:00
 OFF_HOURS_END = 7     # 07:00 next day -> hour < 7 or >= 19 is off-hours
@@ -266,3 +273,86 @@ def compute_risk_score(user: str, start_time: Optional[str] = None, end_time: Op
     }
     score = sum(signals[k] * weights[k] for k in signals)
     return {"user": user, "risk_score": score, "signal_breakdown": signals}
+
+
+def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time",
+                     start_time: Optional[str] = None, end_time: Optional[str] = None):
+    """Statistically detect anomalies in ONE user's own event history for one
+    event type, relative to that user's own baseline - not a fixed rule.
+
+    analysis="time":   finds events whose time-of-day breaks the user's usual
+                       schedule (handles night shift / rotating shift correctly).
+    analysis="volume": finds days whose event COUNT is unusual for that weekday.
+
+    Fetches the full matching set (up to a safety cap) so the statistics see
+    every relevant event, then applies Hartigan's dip test to choose between
+    Modified Z-score (one cluster) and DBSCAN (multiple clusters)."""
+    index = _EVENT_TYPE_INDEX.get(event_type)
+    if not index:
+        return {"error": f"unknown event_type '{event_type}', expected one of {list(_EVENT_TYPE_INDEX)}"}
+
+    must = [{"term": {"user": user}}]
+    tf = _time_range_filter("date", start_time, end_time)
+    if tf:
+        must.append(tf)
+    cap = PD.MAX_EVENTS_FOR_PATTERN_ANALYSIS
+    docs, total = _run_search(index, must, size=cap, sort_field=_EVENT_TYPE_SORT.get(event_type, "date"))
+    if not docs:
+        return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
+                "summary": f"No {event_type} events found for user {user}; nothing to analyze."}
+
+    if analysis == "volume":
+        result = PD.analyze_daily_volume_pattern(docs)
+    else:
+        result = PD.analyze_time_of_day_pattern(docs)
+
+    result["user"] = user
+    result["event_type"] = event_type
+    result["total_matched"] = total
+    if total > cap:
+        # Be explicit when the statistics ran on a capped sample, not the whole set.
+        result["summary"] = (f"NOTE: user has {total} {event_type} events but analysis used the first "
+                             f"{cap} (safety cap) - findings may be incomplete. ") + result["summary"]
+    return result
+
+
+def _population_risk_signals(start_time: Optional[str] = None, end_time: Optional[str] = None,
+                             max_users: int = 1200):
+    """Compute the 4 risk signals (off-hours logons, device connects,
+    removable-media file events, external emails) for EVERY user, via four
+    Elasticsearch terms aggregations rather than per-user loops. Returns
+    {user_id: {signal: count}} - the population matrix Isolation Forest needs."""
+    es = get_client()
+    tf_date = _time_range_filter("date", start_time, end_time)
+    base_filter = [tf_date] if tf_date else []
+    signals = {}
+
+    def _agg(index, extra_must, label):
+        body = {
+            "query": {"bool": {"must": base_filter + extra_must}} if (base_filter or extra_must) else {"match_all": {}},
+            "size": 0,
+            "aggs": {"by_user": {"terms": {"field": "user", "size": max_users}}},
+        }
+        resp = es.search(index=index, body=body)
+        for b in resp["aggregations"]["by_user"]["buckets"]:
+            signals.setdefault(b["key"], {})[label] = b["doc_count"]
+
+    _agg("insider-logon", [{"script": _OFF_HOURS_SCRIPT}], "off_hours_logons")
+    _agg("insider-device", [], "device_connects")
+    _agg("insider-file", [], "removable_media_file_events")
+    _agg("insider-email", [{"script": {"script": {"source": "!doc['to'].value.endsWith('dtaa.com')"}}}], "external_emails")
+
+    keys = ["off_hours_logons", "device_connects", "removable_media_file_events", "external_emails"]
+    for u in signals:
+        for k in keys:
+            signals[u].setdefault(k, 0)
+    return signals
+
+
+def rank_user_anomaly(user: str, start_time: Optional[str] = None, end_time: Optional[str] = None):
+    """Rank how anomalous ONE user is COMPARED TO THE WHOLE USER POPULATION,
+    jointly across the 4 risk signals, using Isolation Forest (Liu, Ting &
+    Zhou 2008). Complements compute_risk_score's fixed weights with a
+    population-relative, data-driven rank (e.g. 'top 1% most anomalous')."""
+    population = _population_risk_signals(start_time=start_time, end_time=end_time)
+    return PD.analyze_population_outlier(user, population)

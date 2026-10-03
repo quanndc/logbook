@@ -32,11 +32,26 @@ SYSTEM_PROMPT = (
     "NO emoji, NO I/II/III-style sections.\n"
     "- Cite concrete figures from the tools (times, users, counts) as evidence; "
     "never fabricate information the tools did not return.\n"
+    "- NATURAL LANGUAGE: write for a non-technical investigator. State plainly what was (or was not) "
+    "found, then give the supporting evidence (dates, clock times like 09:15, counts). Do NOT expose "
+    "internal/statistical jargon - never write words like 'baseline', 'dip test', 'p-value', 'z-score', "
+    "'modified z-score', 'percentile', 'unimodal', 'DBSCAN', 'isolation forest', or raw decimal hours "
+    "like '9.25h' (say '09:15' instead). Just answer the question the way a person would explain it.\n"
     "- Do NOT proactively suggest remediation/prevention actions unless the user explicitly asked for that.\n"
     "- Do NOT make up a specific year or date for the start_time/end_time parameters if the user did not "
     "state one - leave those parameters blank to fetch all available data; do NOT guess the current year.\n"
     "- Do NOT infer a filter value (such as severity) from the user's emotionally-loaded wording "
-    "(e.g. 'serious') unless you are sure it matches the tool's enum - if unsure, call the tool without that filter."
+    "(e.g. 'serious') unless you are sure it matches the tool's enum - if unsure, call the tool without that filter.\n"
+    "- QUERY SCOPE: read the question carefully and set every filter it implies (user/host named, "
+    "time range stated, event type asked about) so the tool call matches exactly what was asked - "
+    "an unscoped or overly broad call wastes the sample on irrelevant data.\n"
+    "- DATA COVERAGE: once a tool call is scoped to a specific user or host (regardless of what the "
+    "question is about - a count, a pattern, an anomaly, anything), ALWAYS re-call that same tool with "
+    "limit=X right after reading 'Found a TOTAL OF X matching events' in its first summary, so you review "
+    "the complete matching set instead of just the first few records - PROVIDED X is 300 or less. If X is "
+    "more than 300, do not claim to have reviewed every event - say so explicitly and base your answer on "
+    "aggregate signals instead (e.g. compute_risk_score, aggregate_by_user, or off_hours_only/external_only "
+    "filters)."
 )
 
 TOOL_FUNCS = {
@@ -49,6 +64,8 @@ TOOL_FUNCS = {
     "aggregate_by_user": handlers.aggregate_by_user,
     "compute_risk_score": handlers.compute_risk_score,
     "search_system_events": handlers.search_system_events,
+    "detect_anomalies": handlers.detect_anomalies,
+    "rank_user_anomaly": handlers.rank_user_anomaly,
 }
 
 
@@ -58,7 +75,15 @@ def call_ollama_raw(messages, use_tools: bool = True, think: bool = False):
         "messages": messages,
         "stream": False,
         "think": think,
-        "options": {"temperature": 0.2},
+        # num_ctx: Ollama defaults to 4096 for this model if left unset, which a
+        # multi-tool-call "full" pipeline run (planning + reactive loop + several
+        # tool results + completeness-check + synthesis) can silently exceed -
+        # Ollama then drops the earliest context with no error, which looks
+        # exactly like the miscounting/dropped-instruction failures already
+        # observed. 32768 is comfortably inside the model's 262144 architectural
+        # max and the Mac's 18GB unified memory headroom (model + KV cache was
+        # 5.5GB at num_ctx=4096).
+        "options": {"temperature": 0.2, "num_ctx": 32768},
     }
     if use_tools:
         body["tools"] = TOOLS
@@ -80,6 +105,9 @@ FINAL_ANSWER_INSTRUCTION = (
     "- ONLY answer exactly what was asked, no recommendations/checklists/next steps unless asked.\n"
     "- Use ENGLISH, plain prose, at most 5-8 sentences.\n"
     "- NO markdown (no #, no **, no tables, no bullet lists), NO emoji.\n"
+    "- Write naturally for a NON-TECHNICAL investigator: say plainly what was found, then the evidence. "
+    "Do NOT use internal/statistical jargon - never write 'baseline', 'dip test', 'p-value', 'z-score', "
+    "'percentile', 'unimodal', 'DBSCAN', 'isolation forest', or decimal hours like '9.25h' (write '09:15').\n"
     "- Cite concrete figures (times, users, counts) from the data above as evidence, "
     "never fabricate information not present in the data. If the data is empty, say clearly that nothing was found.\n"
     "- IMPORTANT: if a data block has a line starting with 'Found a TOTAL OF X matching events...', that number X IS "
@@ -138,6 +166,83 @@ def _format_evidence_for_synthesis(calls: list) -> str:
     return "\n\n".join(blocks)
 
 
+# Anomaly/pattern intent, in English AND Vietnamese - the small model's tool
+# choice is non-deterministic (the same question routes to search_* on one run
+# and detect_anomalies on the next), so when the question clearly asks about
+# unusual/irregular behaviour we deterministically inject a routing directive
+# rather than hoping the model picks the right tool by sampling.
+_ANOMALY_INTENT_WORDS = (
+    "unusual", "anomal", "abnormal", "irregular", "outlier", "out of the ordinary",
+    "deviat", "stands out", "stand out", "break pattern", "breaks pattern", "odd ",
+    "suspicious pattern", "strange",
+    # Vietnamese
+    "bất thường", "khác thường", "bất bình thường", "đáng ngờ", "khả nghi",
+    "lạ thường", "ngoài quy luật", "dị thường",
+)
+_ROUTING_DIRECTIVE = (
+    "\n\n[ROUTING DIRECTIVE] This question asks whether a specific user's or host's behaviour is "
+    "UNUSUAL / ANOMALOUS relative to a baseline. You MUST use the statistical tool detect_anomalies "
+    "(analysis='time' for unusual timing, analysis='volume' for unusual daily counts), and/or "
+    "rank_user_anomaly for population comparison. Do NOT answer this from search_* with an "
+    "off_hours_only/external_only filter and a raw count - a fixed threshold like 'before 7am / after 7pm' "
+    "does NOT capture what is unusual for THIS user's own pattern (e.g. a 09:00 login is normal by the "
+    "clock but abnormal for a night-shift worker). Call detect_anomalies with the right event_type."
+)
+
+
+import re as _re
+# A question that pins an explicit date window ("between 23/10/2010 and 29/10/2010",
+# "on 2010-10-23") is a SCOPED COUNT question ("how many X in this window"), even if
+# it loosely says "unusual" - the existing search_* + exact-count path is correct for
+# those and matches their ground truth. The anomaly router is for OPEN questions about
+# a user's own baseline ("is user X's login pattern unusual?"), which carry no window.
+_DATE_RANGE_RE = _re.compile(
+    r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{1,2}-\d{1,2}\b|\bbetween\b.*\band\b",
+    _re.IGNORECASE,
+)
+
+
+def _has_explicit_date_window(question: str) -> bool:
+    return bool(_DATE_RANGE_RE.search(question))
+
+
+def _has_anomaly_intent(question: str) -> bool:
+    """Fast keyword fallback (used only if the LLM classifier call fails)."""
+    low = question.lower()
+    if _has_explicit_date_window(question):
+        return False  # scoped count question, not a baseline-anomaly question
+    return any(w in low for w in _ANOMALY_INTENT_WORDS)
+
+
+_INTENT_CLASSIFIER_PROMPT = (
+    "You are an intent classifier for a log-investigation assistant. Decide whether the user's question "
+    "is asking whether a specific user's or host's behaviour is UNUSUAL / ANOMALOUS / IRREGULAR relative "
+    "to that entity's OWN normal pattern (e.g. 'does user X have any unusual login behaviour', "
+    "'did Y act abnormally', 'is this host behaving strangely'), in ANY language and EVEN IF WORDS ARE "
+    "MISSPELLED.\n"
+    "Answer NO if the question is instead a plain count/lookup or is scoped to an explicit date window "
+    "('how many USB events between 23/10 and 29/10', 'who logged in on 2010-10-23', 'what is X's risk score').\n"
+    "Reply with EXACTLY one word: YES or NO.\n\n"
+    "QUESTION: {question}"
+)
+
+
+def _classify_anomaly_intent(question: str) -> bool:
+    """LLM-based intent check: is this a 'behaviour unusual vs own baseline' question?
+    Robust to typos and phrasing (unlike keyword matching) because the model reads
+    meaning. A focused YES/NO classification is far more reliable on a 9B model than
+    free tool selection. Falls back to the keyword heuristic if the call errors."""
+    try:
+        raw = call_ollama_raw(
+            [{"role": "user", "content": _INTENT_CLASSIFIER_PROMPT.format(question=question)}],
+            use_tools=False,
+        )
+        verdict = (raw.get("message", {}).get("content") or "").strip().upper()
+        return verdict.startswith("YES")
+    except Exception:  # noqa: BLE001 - never let the classifier break a real query
+        return _has_anomaly_intent(question)
+
+
 def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: bool = False, mode: str = "full",
                             system_prompt_suffix: str = ""):
     """Same logic as run_agent, but returns full instrumentation: tool-call trace,
@@ -173,6 +278,11 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
     data/instruction-separation mitigation without duplicating the whole prompt.
     """
     assert mode in ("baseline", "evidence_fix", "full"), f"unknown mode '{mode}'"
+    # Deterministic routing backstop: if the question is clearly anomaly-shaped,
+    # append an explicit directive so tool selection does not depend on the 9B
+    # model's non-deterministic sampling. Narrowly gated on anomaly intent, so
+    # ordinary count/lookup questions are untouched.
+    routing_directive = _ROUTING_DIRECTIVE if _classify_anomaly_intent(question) else ""
     system_message = {"role": "system", "content": SYSTEM_PROMPT + system_prompt_suffix}
     collected = []  # list of {"tool": name, "args": args, "result": result}
     llm_calls = []  # list of {"stage": ..., "prompt_tokens": ..., "completion_tokens": ...}
@@ -188,7 +298,7 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
     if mode == "full":
         # Stage 1: planning.
         plan_raw = call_ollama_raw(
-            [system_message, {"role": "user", "content": PLANNING_INSTRUCTION.format(question=question)}],
+            [system_message, {"role": "user", "content": PLANNING_INSTRUCTION.format(question=question) + routing_directive}],
             use_tools=False,
         )
         track("planning", plan_raw)
@@ -197,10 +307,10 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
             print(f"  [plan]\n{plan}", file=sys.stderr)
         messages = [
             system_message,
-            {"role": "user", "content": f"{question}\n\nData collection plan to fully answer the question above:\n{plan}"},
+            {"role": "user", "content": f"{question}\n\nData collection plan to fully answer the question above:\n{plan}{routing_directive}"},
         ]
     else:
-        messages = [system_message, {"role": "user", "content": question}]
+        messages = [system_message, {"role": "user", "content": question + routing_directive}]
 
     def run_tool_rounds(budget):
         """Runs up to `budget` tool-calling rounds against the shared `messages`

@@ -182,4 +182,57 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "detect_anomalies",
+            "description": (
+                "Statistically detect anomalies in ONE user's own history, relative to THAT USER'S OWN "
+                "baseline (not a fixed rule like business-hours). Use this - NOT search_* - whenever the "
+                "question asks whether a user's behavior is unusual/abnormal/irregular, or asks to find "
+                "outliers/anomalies in their logon, device, file, email, or web activity, especially when "
+                "the question does NOT give a specific threshold. It fetches the user's full history and "
+                "runs robust statistics (Hartigan dip test -> Modified Z-score or DBSCAN). "
+                "analysis='time' finds events at an unusual TIME-OF-DAY for this user (e.g. a day-shift login "
+                "from someone who normally works nights - which a fixed off-hours filter would MISS). "
+                "analysis='volume' finds DAYS with an unusual NUMBER of events for that weekday."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string"},
+                    "event_type": {"type": "string", "enum": ["logon", "device", "file", "email", "http"],
+                                   "description": "which activity to analyze"},
+                    "analysis": {"type": "string", "enum": ["time", "volume"],
+                                 "description": "'time' = unusual time-of-day; 'volume' = unusual daily count. Default 'time'."},
+                    "start_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},
+                    "end_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rank_user_anomaly",
+            "description": (
+                "Rank how anomalous ONE user is COMPARED TO ALL OTHER USERS, jointly across off-hours logons, "
+                "device connects, removable-media file copies, and external emails, using an Isolation Forest. "
+                "Use when the question asks how a user compares to everyone else, or whether they stand out "
+                "across the whole organization (population-relative), rather than against their own history. "
+                "compute_risk_score gives one user's absolute weighted score; this gives their rank/percentile "
+                "within the population."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string"},
+                    "start_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},
+                    "end_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},
+                },
+                "required": ["user"],
+            },
+        },
+    },
 ]
