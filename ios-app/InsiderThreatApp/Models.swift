@@ -56,10 +56,21 @@ struct AnyCodable: Codable {
     }
 }
 
+/// One stage in the agent's A->Z pipeline, shown as a timeline in the UI.
+struct PipelineStep: Decodable, Identifiable {
+    let id = UUID()
+    let stage: String   // intent | planning | tool | completeness | synthesis
+    let title: String
+    let detail: String
+    let reason: String?
+    enum CodingKeys: String, CodingKey { case stage, title, detail, reason }
+}
+
 struct AskResponse: Decodable {
     let question: String
     let answer: String
     let toolCalls: [ToolCall]
+    let steps: [PipelineStep]?
     let totalPromptTokens: Int
     let totalCompletionTokens: Int
     let totalTokens: Int
@@ -67,7 +78,7 @@ struct AskResponse: Decodable {
     let gradingReason: String?
 
     enum CodingKeys: String, CodingKey {
-        case question, answer, verdict
+        case question, answer, verdict, steps
         case toolCalls = "tool_calls"
         case totalPromptTokens = "total_prompt_tokens"
         case totalCompletionTokens = "total_completion_tokens"
@@ -417,7 +428,7 @@ struct RecentRun: Decodable, Identifiable {
     /// live answer.
     var asAskResponse: AskResponse {
         AskResponse(
-            question: question, answer: answer, toolCalls: toolCalls,
+            question: question, answer: answer, toolCalls: toolCalls, steps: nil,
             totalPromptTokens: promptTokens, totalCompletionTokens: completionTokens,
             totalTokens: totalTokens, verdict: verdict.isEmpty ? nil : verdict,
             gradingReason: gradingReason.isEmpty ? nil : gradingReason

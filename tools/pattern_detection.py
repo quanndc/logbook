@@ -113,17 +113,27 @@ def _analyze_time_group(parsed: list) -> dict:
         is_outlier = np.abs(scores) >= MODIFIED_ZSCORE_THRESHOLD
     else:
         method = "dbscan"
+        scores = np.zeros_like(deviations)
         is_outlier = _density_outliers(deviations)
 
-    outliers = [
-        {"date": parsed[i][1].isoformat(), "hour": round(float(hours[i]), 2), "raw_event": parsed[i][0]}
-        for i in range(len(parsed)) if is_outlier[i]
-    ]
+    outliers = []
+    for i in range(len(parsed)):
+        if not is_outlier[i]:
+            continue
+        o = {"date": parsed[i][1].isoformat(), "hour": round(float(hours[i]), 2),
+             "hours_from_usual": round(abs(float(deviations[i])), 2), "raw_event": parsed[i][0]}
+        if method == "modified_zscore":
+            o["zscore"] = round(float(scores[i]), 1)
+        outliers.append(o)
     normal_hours = hours[~is_outlier]
     baseline = (f"{int(np.median(normal_hours)):02d}:{int((np.median(normal_hours) % 1) * 60):02d}"
                 if len(normal_hours) else "n/a")
+    med_d = float(np.median(deviations))
+    mad_d = float(np.median(np.abs(deviations - med_d)))
+    scale = mad_d if mad_d > 0 else (float(np.mean(np.abs(deviations - med_d))) or 1e-9)
     return {"method": method, "unimodal": unimodal, "p_value": p_value,
-            "n": len(parsed), "typical_time": baseline, "outliers": outliers}
+            "n": len(parsed), "typical_time": baseline, "outliers": outliers,
+            "mad_hours": round(scale, 2)}
 
 
 def analyze_time_of_day_pattern(events: list, date_field: str = "date",
@@ -190,6 +200,50 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
         else:
             parts.append(f"This user keeps {routine}, and every {label} fits it - nothing out of the ordinary.")
 
+    methods = sorted({r.get("method") for r in group_results.values()
+                      if r.get("method") in ("modified_zscore", "dbscan")})
+    name_map = {"modified_zscore": "Modified Z-score", "dbscan": "DBSCAN"}
+    used = ", ".join(name_map[m] for m in methods) or "n/a"
+    method_explanation = (
+        f"Factor analysed: time-of-day of each {group_field if has_groups else 'event'} vs this user's own history "
+        f"(hours handled on a 24h circle so 23:00 and 01:00 count as close). "
+        f"Hartigan's Dip Test decides, per activity, whether the schedule is one cluster or several, then applies: {used}. "
+        f"Modified Z-score: M = 0.6745·(value − median)/MAD, flagged when |M| ≥ {MODIFIED_ZSCORE_THRESHOLD} "
+        f"(MeanAD fallback when MAD = 0); robust because it uses median/MAD, not mean/std."
+    )
+    # Worked chain with the ACTUAL numbers, for the UI.
+    computation = [
+        f"Step 1 — Data: {len(parsed)} events for this user from Elasticsearch"
+        + (", split by activity type (each analysed separately)." if has_groups else "."),
+    ]
+    for g, gr in group_results.items():
+        if gr.get("method") == "insufficient_data":
+            continue
+        gname = g if has_groups else "event"
+        mad_h = gr.get("mad_hours", 0)
+        computation.append(
+            f"Step 2 — {gname}: this user's usual time = {gr['typical_time']} "
+            f"(median clock-time of their {gr['n']} {gname}s)."
+        )
+        computation.append(
+            f"Step 3 — {gname}: on normal days the time barely moves; the typical wiggle around "
+            f"{gr['typical_time']} is only ±{mad_h}h (that is the MAD, in hours)."
+        )
+        for o in gr.get("outliers", []):
+            t = o["date"][11:16]
+            if "zscore" in o:
+                computation.append(
+                    f"Step 4 — {o['date'][:10]} at {t}: that is {o['hours_from_usual']}h away from the usual "
+                    f"{gr['typical_time']} → M = 0.6745 × {o['hours_from_usual']} / {mad_h:.2f} ≈ {o['zscore']} "
+                    f"→ |{o['zscore']}| ≥ {MODIFIED_ZSCORE_THRESHOLD} ⇒ UNUSUAL."
+                )
+            else:
+                computation.append(
+                    f"Step 4 — {o['date'][:10]} at {t}: {o['hours_from_usual']}h from the nearest of this "
+                    f"user's regular schedules → in no dense cluster ⇒ UNUSUAL (density clustering)."
+                )
+    if not all_outliers:
+        computation.append("Step 4 — Every event fell within the user's usual time(s); none crossed the threshold.")
     return {
         "analysis": "time_of_day",
         "grouped_by": group_field if has_groups else None,
@@ -197,23 +251,33 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
         "n_outliers": len(all_outliers),
         "outliers": all_outliers[:20],
         "per_group": {g: {k: v for k, v in r.items() if k != "outliers"} for g, r in group_results.items()},
+        "method_explanation": method_explanation,
+        "computation": computation,
         "summary": " ".join(parts),
     }
 
 
-def analyze_daily_volume_pattern(events: list, date_field: str = "date") -> dict:
+def analyze_daily_volume_pattern(events: list = None, date_field: str = "date",
+                                 daily_counts: dict = None) -> dict:
     """Finds DAYS whose event COUNT is unusual relative to this user's/host's
     own typical count for that day of the week - a distinct question from
-    'is this one event's time unusual' (use analyze_time_of_day_pattern for that)."""
-    events = events[:MAX_EVENTS_FOR_PATTERN_ANALYSIS]
-    parsed_dates = [_parse_dt(e.get(date_field, "")) for e in events]
-    parsed_dates = [d for d in parsed_dates if d is not None]
-    if not parsed_dates:
-        return {"method": "insufficient_data", "summary": "No timestamped events to analyze."}
+    'is this one event's time unusual' (use analyze_time_of_day_pattern for that).
 
-    counts_by_day = defaultdict(int)
-    for d in parsed_dates:
-        counts_by_day[d.date()] += 1
+    Pass EITHER `daily_counts` ({date: count}, preferred - computed by an ES
+    aggregation so every day is counted with no cap) OR raw `events`."""
+    if daily_counts is not None:
+        counts_by_day = dict(daily_counts)
+    else:
+        events = (events or [])[:MAX_EVENTS_FOR_PATTERN_ANALYSIS]
+        parsed_dates = [_parse_dt(e.get(date_field, "")) for e in events]
+        parsed_dates = [d for d in parsed_dates if d is not None]
+        if not parsed_dates:
+            return {"method": "insufficient_data", "summary": "No timestamped events to analyze."}
+        counts_by_day = defaultdict(int)
+        for d in parsed_dates:
+            counts_by_day[d.date()] += 1
+    if not counts_by_day:
+        return {"method": "insufficient_data", "summary": "No events to analyze."}
     by_weekday = defaultdict(list)
     for day, count in counts_by_day.items():
         by_weekday[day.weekday()].append((day, count))
@@ -245,14 +309,73 @@ def analyze_daily_volume_pattern(events: list, date_field: str = "date") -> dict
     # e.g. mass file copy/exfiltration); a quiet day is not a security signal.
     is_outlier = (scores >= MODIFIED_ZSCORE_THRESHOLD)
 
+    # Capture the scale actually used by _modified_zscore, so the shown arithmetic
+    # matches the reported M exactly.
+    _med_r = float(np.median(residuals_arr))
+    _mad = float(np.median(np.abs(residuals_arr - _med_r)))
+    if _mad > 0:
+        scale_val, scale_label = _mad, f"MAD={_mad:.2f}"
+        divisor = _mad / 0.6745  # so M = (resid - med)/divisor
+    else:
+        _meanad = float(np.mean(np.abs(residuals_arr - _med_r))) or 1e-9
+        scale_val, scale_label = _meanad, f"MeanAD={_meanad:.2f}"
+        divisor = 1.253314 * _meanad
+
+    _wd_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     outliers = [
-        {"date": day.isoformat(), "count": count, "typical_for_that_weekday": baseline}
-        for (day, count, baseline), flag in zip(day_lookup, is_outlier) if flag
+        {"date": day.isoformat(), "count": count, "typical_for_that_weekday": baseline,
+         "weekday": _wd_names[day.weekday()], "zscore": round(float(score), 1)}
+        for (day, count, baseline), score, flag in zip(day_lookup, scores, is_outlier) if flag
     ]
     outliers.sort(key=lambda o: o["date"])
 
+    n_events = int(sum(counts_by_day.values()))
+    # Compact view of the raw daily counts so the reader sees the input numbers.
+    _all_counts = sorted(counts_by_day.items())
+    _counts_preview = ", ".join(f"{d.strftime('%m-%d')}={c}" for d, c in _all_counts[:8])
+    _resid_abs = sorted(round(abs(r - _med_r), 1) for r in residuals_arr)
+    computation = [
+        f"Step 1 — Data: {n_events} events for this user from Elasticsearch, counted into {len(day_lookup)} daily totals.",
+        f"Step 2 — Daily counts (first days): {_counts_preview}, ...  (most days are low; one is not).",
+    ]
+    for o in outliers[:5]:
+        wd = o["weekday"]
+        same_wd = sorted(c for (day, c) in counts_by_day.items() if _wd_names[day.weekday()] == wd)
+        resid = o["count"] - o["typical_for_that_weekday"]
+        computation.append(
+            f"Step 3 — Baseline for {o['date']} ({wd}): all {wd}s had counts {same_wd} "
+            f"→ median = {o['typical_for_that_weekday']:.0f} (that is this user's 'normal' {wd})."
+        )
+        computation.append(
+            f"Step 4 — This day = {o['count']} → difference from normal = {o['count']} − "
+            f"{o['typical_for_that_weekday']:.0f} = {resid:+.0f}."
+        )
+        computation.append(
+            f"Step 5 — Spread: most days sit on their weekday-median (difference 0); the middle of all "
+            f"|differences| is {scale_label} (this is how much a day normally wiggles)."
+        )
+        computation.append(
+            f"Step 6 — Robust z-score M = 0.6745 × (difference) / {scale_label.split('=')[0]} "
+            f"= 0.6745 × {resid:.0f} / {scale_val:.2f} = {o['zscore']}."
+        )
+        computation.append(
+            f"Step 7 — {o['zscore']} ≥ {MODIFIED_ZSCORE_THRESHOLD} ⇒ this day is flagged UNUSUAL "
+            f"(it is ~{abs(o['zscore']):.0f}× the normal daily wiggle)."
+        )
+    if not outliers:
+        computation.append("No day's count was far enough above its weekday median to cross the threshold "
+                           f"(spread {scale_label}); nothing flagged.")
+
+    method_explanation = (
+        "Factor analysed: number of events per day. Each day's count is compared to the median count "
+        "for the SAME weekday (every Monday vs other Mondays), then Modified Z-score flags spikes: "
+        f"M = 0.6745·(count − median)/MAD, flagged when M ≥ {MODIFIED_ZSCORE_THRESHOLD} "
+        "(MeanAD fallback when MAD = 0). Only upward spikes are flagged (a busy day), not quiet days."
+    )
     return {
         "method": method,
+        "method_explanation": method_explanation,
+        "computation": computation,
         "n_days_analyzed": len(day_lookup),
         "n_outlier_days": len(outliers),
         "outlier_days": outliers[:20],
@@ -299,8 +422,27 @@ def analyze_population_outlier(user: str, population_signals: dict) -> dict:
     else:
         standing = f"looks fairly ordinary compared to the rest of the organisation (more unusual than only about {100 - top_pct:.0f}% of everyone)"
 
+    method_explanation = (
+        f"Method: Isolation Forest over all {len(users)} users. Factors (4, compared jointly): "
+        "off-hours logons, device connects, removable-media file copies, external emails. "
+        "The model measures how easily each user is isolated from the rest; a user that separates "
+        "quickly is more anomalous. Output is this user's rank/percentile within the population."
+    )
+    computation = [
+        f"Step 1 — Data: 4 activity signals computed for EVERY one of the {len(users)} users "
+        "(via Elasticsearch aggregations).",
+        f"Step 2 — This user's 4 signals = [off-hours logons={sig.get('off_hours_logons', 0)}, "
+        f"device connects={sig.get('device_connects', 0)}, removable-media files={sig.get('removable_media_file_events', 0)}, "
+        f"external emails={sig.get('external_emails', 0)}].",
+        "Step 3 — Isolation Forest builds random trees and measures how few splits it takes to isolate each "
+        "user; a user that separates almost immediately is an outlier.",
+        f"Step 4 — This user was isolated faster than almost everyone → ranked #{user_rank} of {len(users)} "
+        f"most anomalous → top {top_pct:.1f}% of the organisation.",
+    ]
     return {
         "method": "isolation_forest",
+        "method_explanation": method_explanation,
+        "computation": computation,
         "population_size": len(users),
         "user_anomaly_rank": user_rank,
         "user_percentile": round(100 * (1 - user_rank / len(users)), 1),

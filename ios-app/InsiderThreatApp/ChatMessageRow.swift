@@ -121,6 +121,16 @@ struct ChatMessageRow: View {
 
     private func expandedDetail(_ resp: AskResponse) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let steps = resp.steps, !steps.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("HOW THE ANSWER WAS PRODUCED (STEP BY STEP)")
+                        .font(.system(size: 9, weight: .bold)).foregroundStyle(AppTheme.textTertiary)
+                    ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
+                        stepRow(step, isLast: idx == steps.count - 1)
+                    }
+                }
+            }
+
             if !resp.toolCalls.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("TOOLS CALLED & EVIDENCE").font(.system(size: 9, weight: .bold)).foregroundStyle(AppTheme.textTertiary)
@@ -153,6 +163,67 @@ struct ChatMessageRow: View {
         VStack(alignment: .leading, spacing: 1) {
             Text(value).font(.system(size: 12, weight: .bold, design: .rounded)).foregroundStyle(AppTheme.textPrimary)
             Text(label).font(.system(size: 9)).foregroundStyle(AppTheme.textTertiary)
+        }
+    }
+
+    // MARK: - Pipeline step timeline
+
+    private func stepRow(_ step: PipelineStep, isLast: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            // Left rail: icon dot + connecting line.
+            VStack(spacing: 0) {
+                ZStack {
+                    Circle().fill(stepColor(step.stage).opacity(0.18)).frame(width: 22, height: 22)
+                    Image(systemName: stepIcon(step.stage))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(stepColor(step.stage))
+                }
+                if !isLast {
+                    Rectangle().fill(AppTheme.textTertiary.opacity(0.25))
+                        .frame(width: 1.5).frame(maxHeight: .infinity)
+                }
+            }
+            .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(step.title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(AppTheme.textPrimary)
+                if let reason = step.reason, !reason.isEmpty {
+                    (Text("Why: ").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(stepColor(step.stage))
+                     + Text(reason).font(.system(size: 10.5)).foregroundStyle(AppTheme.textSecondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Text(step.detail)
+                    .font(.system(size: 11, design: step.stage == "tool" ? .monospaced : .default))
+                    .foregroundStyle(AppTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(.bottom, isLast ? 0 : 8)
+            }
+        }
+    }
+
+    private func stepIcon(_ stage: String) -> String {
+        switch stage {
+        case "intent": return "brain"
+        case "planning": return "list.bullet.rectangle"
+        case "tool": return "magnifyingglass"
+        case "completeness": return "checkmark.seal"
+        case "synthesis": return "text.bubble"
+        default: return "circle"
+        }
+    }
+
+    private func stepColor(_ stage: String) -> Color {
+        switch stage {
+        case "intent": return AppTheme.accentBlue
+        case "planning": return AppTheme.accentPurple
+        case "tool": return AppTheme.accentGreen
+        case "completeness": return AppTheme.accentOrange
+        case "synthesis": return AppTheme.accentBlue
+        default: return AppTheme.textTertiary
         }
     }
 }

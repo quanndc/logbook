@@ -160,6 +160,13 @@ def _format_evidence_for_synthesis(calls: list) -> str:
             lines.append(result["summary"])
             for e in (result.get("events") or [])[:5]:
                 lines.append("  vd: " + json.dumps(e, ensure_ascii=False, default=str))
+        elif isinstance(result, dict):
+            # Drop method_explanation here: it is for the UI's "how it was computed"
+            # view, not for the answer - keeping it would feed statistical jargon
+            # (formula/method names) into the synthesis the user reads.
+            lines.append(json.dumps({k: v for k, v in result.items()
+                                     if k not in ("method_explanation", "computation")},
+                                    ensure_ascii=False, default=str))
         else:
             lines.append(json.dumps(result, ensure_ascii=False, default=str))
         blocks.append("\n".join(lines))
@@ -243,6 +250,45 @@ def _classify_anomaly_intent(question: str) -> bool:
         return _has_anomaly_intent(question)
 
 
+_TOOL_REASON = {
+    "detect_anomalies": "to check whether the user's own pattern (timing or daily volume) departs from "
+                        "their normal - something a fixed threshold would miss.",
+    "rank_user_anomaly": "to see how unusual this user is compared with everyone else in the organisation.",
+    "compute_risk_score": "to combine the user's key signals into one weighted risk figure.",
+    "search_logon_events": "to pull the matching logon/logoff records as evidence.",
+    "search_device_events": "to pull the matching USB/device records as evidence.",
+    "search_file_events": "to pull the matching removable-media file records as evidence.",
+    "search_email_events": "to pull the matching email records as evidence.",
+    "search_http_events": "to pull the matching web-browsing records as evidence.",
+    "search_system_events": "to pull the matching infrastructure/syslog records as evidence.",
+    "get_ldap_record": "to resolve the user's role/department.",
+    "aggregate_by_user": "to rank users by how many of this event type they have.",
+}
+
+
+def _args_str(args: dict) -> str:
+    return ", ".join(f"{k}={v}" for k, v in (args or {}).items()) or "(no arguments)"
+
+
+def _tool_result_oneline(result) -> str:
+    """One-line human summary of a tool result, for the step timeline."""
+    if isinstance(result, dict):
+        if "error" in result:
+            return f"error: {result['error']}"
+        if "summary" in result and result["summary"]:
+            s = str(result["summary"])
+            return s if len(s) <= 180 else s[:177] + "..."
+        if "risk_score" in result:
+            return f"risk score = {result['risk_score']}"
+        if "found" in result:  # get_ldap_record
+            return "record found" if result.get("found") else "no record found"
+        if "top_users" in result:
+            return f"{len(result['top_users'])} users ranked"
+        if "total_matched" in result:
+            return f"{result['total_matched']} matching events"
+    return str(result)[:180]
+
+
 def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: bool = False, mode: str = "full",
                             system_prompt_suffix: str = ""):
     """Same logic as run_agent, but returns full instrumentation: tool-call trace,
@@ -282,10 +328,25 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
     # append an explicit directive so tool selection does not depend on the 9B
     # model's non-deterministic sampling. Narrowly gated on anomaly intent, so
     # ordinary count/lookup questions are untouched.
-    routing_directive = _ROUTING_DIRECTIVE if _classify_anomaly_intent(question) else ""
+    anomaly_routed = _classify_anomaly_intent(question)
+    routing_directive = _ROUTING_DIRECTIVE if anomaly_routed else ""
     system_message = {"role": "system", "content": SYSTEM_PROMPT + system_prompt_suffix}
     collected = []  # list of {"tool": name, "args": args, "result": result}
     llm_calls = []  # list of {"stage": ..., "prompt_tokens": ..., "completion_tokens": ...}
+    steps = []      # ordered A->Z pipeline trace for the UI
+
+    def add_step(stage, title, detail, reason=""):
+        steps.append({"stage": stage, "title": title, "detail": detail, "reason": reason})
+
+    add_step("intent", "1. Understand the question",
+             ("Recognised an 'is this unusual vs the user's own baseline?' question, so the statistical "
+              "anomaly tools are required." if anomaly_routed
+              else "A standard lookup/count question - the agent picks tools on its own."),
+             reason=("A fixed rule like 'before 7am / after 7pm' cannot say what is unusual for THIS "
+                     "specific user, so the agent first decides whether the question needs the "
+                     "baseline-relative statistical tools." if anomaly_routed
+                     else "The question can be answered by looking up or counting records directly, "
+                          "so no special routing is needed."))
 
     def track(stage, raw):
         llm_calls.append({
@@ -303,6 +364,9 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
         )
         track("planning", plan_raw)
         plan = plan_raw["message"].get("content", "").strip()
+        add_step("planning", "2. Plan what data to collect", plan or "(no checklist produced)",
+                 reason=("Breaking the question into an explicit checklist stops the small model from "
+                         "stopping early and leaving part of a multi-part question unanswered."))
         if verbose:
             print(f"  [plan]\n{plan}", file=sys.stderr)
         messages = [
@@ -346,6 +410,13 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
                         result = {"error": str(e)}
 
                 collected.append({"tool": name, "args": args, "result": result})
+                _detail = f"args: {_args_str(args)}\n→ {_tool_result_oneline(result)}"
+                if isinstance(result, dict) and result.get("computation"):
+                    _detail += "\n\nHow it was computed:\n" + "\n".join(result["computation"])
+                elif isinstance(result, dict) and result.get("method_explanation"):
+                    _detail += f"\n\nHow it was computed: {result['method_explanation']}"
+                add_step("tool", f"Query: {name}", _detail,
+                         reason=_TOOL_REASON.get(name, "to collect the data needed to answer the question."))
                 messages.append({
                     "role": "tool",
                     "content": json.dumps(result, ensure_ascii=False, default=str),
@@ -386,10 +457,16 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
             ], use_tools=False)
             track("completeness_check", check_raw)
             verdict = check_raw["message"].get("content", "").strip()
+            is_sufficient = verdict.upper().startswith("SUFFICIENT") and len(verdict) <= 12
+            add_step("completeness", "Check the data is enough",
+                     "All required data was collected." if is_sufficient
+                     else f"Still missing, fetching more:\n{verdict}",
+                     reason=("An isolated check against the plan catches any missing item before the agent "
+                             "commits to an answer, instead of silently answering only part of the question."))
             if verbose:
                 print(f"  [completeness check] {verdict}", file=sys.stderr)
 
-            if not (verdict.upper().startswith("SUFFICIENT") and len(verdict) <= 12):
+            if not is_sufficient:
                 remaining_budget = max_tool_rounds - initial_budget
                 if remaining_budget > 0:
                     messages.append({
@@ -418,6 +495,10 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
         raw = call_ollama_raw(final_messages, use_tools=False)
         track("final_synthesis", raw)
         answer = raw["message"].get("content", "")
+        add_step("synthesis", "Write the answer",
+                 "Composed the final answer in plain language, citing the evidence collected above.",
+                 reason=("A final isolated pass keeps the answer grounded strictly in the collected evidence "
+                         "(no fabrication) and in plain language for the investigator."))
 
     total_prompt_tokens = sum(c["prompt_tokens"] for c in llm_calls)
     total_completion_tokens = sum(c["completion_tokens"] for c in llm_calls)
@@ -427,6 +508,7 @@ def run_agent_instrumented(question: str, max_tool_rounds: int = 6, verbose: boo
         "mode": mode,
         "tool_calls": collected,
         "llm_calls": llm_calls,
+        "steps": steps,
         "total_prompt_tokens": total_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
         "total_tokens": total_prompt_tokens + total_completion_tokens,

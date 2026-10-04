@@ -272,7 +272,14 @@ def compute_risk_score(user: str, start_time: Optional[str] = None, end_time: Op
         "external_emails": 3,
     }
     score = sum(signals[k] * weights[k] for k in signals)
-    return {"user": user, "risk_score": score, "signal_breakdown": signals}
+    terms = " + ".join(f"{weights[k]}×{signals[k]}" for k in signals)
+    method_explanation = (
+        "Method: fixed weighted sum of 4 signals (a hand-set triage heuristic, not a learned model). "
+        "Formula: risk = 2×off_hours_logons + 3×device_connects + 4×removable_media_file_events "
+        f"+ 3×external_emails = {terms} = {score}."
+    )
+    return {"user": user, "risk_score": score, "signal_breakdown": signals,
+            "method_explanation": method_explanation}
 
 
 def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time",
@@ -295,25 +302,53 @@ def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time
     tf = _time_range_filter("date", start_time, end_time)
     if tf:
         must.append(tf)
+
+    if analysis == "volume":
+        # Volume only needs per-day COUNTS, so use a date_histogram aggregation to
+        # get EVERY day exactly - no raw-event fetch, no 300-cap truncation.
+        daily = _daily_counts(index, must)
+        if not daily:
+            return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
+                    "summary": f"No {event_type} events found for user {user}; nothing to analyze."}
+        result = PD.analyze_daily_volume_pattern(daily_counts=daily)
+        result["user"] = user
+        result["event_type"] = event_type
+        result["total_matched"] = sum(daily.values())
+        return result
+
+    # Time analysis needs individual timestamps, so fetch raw events (capped).
     cap = PD.MAX_EVENTS_FOR_PATTERN_ANALYSIS
     docs, total = _run_search(index, must, size=cap, sort_field=_EVENT_TYPE_SORT.get(event_type, "date"))
     if not docs:
         return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
                 "summary": f"No {event_type} events found for user {user}; nothing to analyze."}
-
-    if analysis == "volume":
-        result = PD.analyze_daily_volume_pattern(docs)
-    else:
-        result = PD.analyze_time_of_day_pattern(docs)
-
+    result = PD.analyze_time_of_day_pattern(docs)
     result["user"] = user
     result["event_type"] = event_type
     result["total_matched"] = total
     if total > cap:
-        # Be explicit when the statistics ran on a capped sample, not the whole set.
         result["summary"] = (f"NOTE: user has {total} {event_type} events but analysis used the first "
                              f"{cap} (safety cap) - findings may be incomplete. ") + result["summary"]
     return result
+
+
+def _daily_counts(index: str, must: list) -> dict:
+    """Per-day event counts for the query, via a date_histogram aggregation -
+    returns {date_obj: count} for every day with >=1 event. No cap."""
+    from datetime import date as _date
+    es = get_client()
+    body = {
+        "query": {"bool": {"must": must}} if must else {"match_all": {}},
+        "size": 0,
+        "aggs": {"per_day": {"date_histogram": {"field": "date", "calendar_interval": "day",
+                                                "min_doc_count": 1, "format": "yyyy-MM-dd"}}},
+    }
+    resp = es.search(index=index, body=body)
+    out = {}
+    for b in resp["aggregations"]["per_day"]["buckets"]:
+        y, m, d = (int(x) for x in b["key_as_string"].split("-"))
+        out[_date(y, m, d)] = b["doc_count"]
+    return out
 
 
 def _population_risk_signals(start_time: Optional[str] = None, end_time: Optional[str] = None,

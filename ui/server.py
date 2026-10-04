@@ -114,6 +114,7 @@ def ask():
         "question": question,
         "answer": result["answer"],
         "tool_calls": tool_calls,
+        "steps": result.get("steps", []),
         "total_prompt_tokens": result["total_prompt_tokens"],
         "total_completion_tokens": result["total_completion_tokens"],
         "total_tokens": result["total_tokens"],

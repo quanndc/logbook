@@ -15,6 +15,7 @@ enum AppTheme {
     static let accentBlue = Color(red: 0.35, green: 0.65, blue: 1.0)
     static let accentPurple = Color(red: 0.62, green: 0.45, blue: 0.95)
     static let accentRed = Color(red: 0.95, green: 0.35, blue: 0.35)
+    static let accentOrange = Color(red: 0.95, green: 0.6, blue: 0.3)
 
     static let cardRadius: CGFloat = 20
     static let panelRadius: CGFloat = 24
