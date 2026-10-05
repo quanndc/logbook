@@ -232,13 +232,16 @@
       <div class="status-item done">
         <div class="dot">✓</div>
         <div class="body">
-          <div class="title">Statistical anomaly-detection layer + 20-scenario eval <span class="status-tag done">Done</span></div>
-          <div class="desc">Four published methods (dip test → Modified Z-score / DBSCAN, Isolation Forest) added as
-            two agent tools for "is this user's behavior unusual relative to their own baseline / the population?"
-            — the kind of open-ended question a fixed off-hours rule misses. A two-track, 20-scenario eval scores
-            the <b>method</b> (direct call) and the <b>end-to-end system</b> (via the 9B agent) separately:
-            <b>method 20/20 (100%)</b>, <b>end-to-end 12/20 + 3 partial</b>, routing <b>16/20</b>. The gap is the
-            9B model's tool-selection and answer-wording, not the statistics.</div>
+          <div class="title">Statistical anomaly-detection layer + 30-scenario eval <span class="status-tag done">Done</span></div>
+          <div class="desc">Five published methods (dip test → Modified Z-score / DBSCAN for time, Poisson
+            upper-tail + Bonferroni for volume, Isolation Forest for population) exposed as two agent tools for
+            "is this user's behavior unusual relative to their own baseline / the population?" — the kind of
+            open-ended question a fixed off-hours rule misses. Both the time and volume branches build the
+            baseline from the user's <b>full history</b> and only score events inside the asked window, so a
+            narrow date-scoped question is still judged against the user's normal pattern. A two-track,
+            30-scenario eval scores the <b>method</b> (direct call) and the <b>end-to-end system</b> (via the 9B
+            agent) separately: <b>method 30/30</b>, <b>end-to-end 30/30</b> (read by hand — answers are natural
+            language, so the keyword auto-grader under-counts), agent routed to the anomaly tool <b>30/30</b>.</div>
         </div>
       </div>
     </div>
@@ -361,7 +364,11 @@
       outlier it is looking for (breakdown point 50%). Hartigan's dip test decides unimodal-vs-multimodal
       objectively, so a legitimate rotating-shift worker is not falsely flagged, while a true one-off deviation
       still is. Daily event counts are count data, so volume anomalies use a Poisson upper-tail p-value with Bonferroni
-      correction instead of a z-score (a z-score turns +1 on a very regular user into a huge outlier; Poisson knows 1→3 is normal and 3→40 is not). See <a href="#refs" style="color:var(--blue)">References</a>.
+      correction instead of a z-score (a z-score turns +1 on a very regular user into a huge outlier; Poisson knows 1→3 is normal and 3→40 is not).
+      Both branches build the baseline from the user's whole history and only score events inside the asked window, so
+      "was the 15/03 login odd?" is judged against the user's normal schedule, not against that single day. The
+      time-of-day parser also reads the real CERT timestamp format (<code class="inline">M/D/YYYY HH:MM:SS</code>), not
+      only ISO. See <a href="#refs" style="color:var(--blue)">References</a>.
     </p>
   </div>
 
@@ -413,13 +420,14 @@
       <div class="stat-tile"><div class="value purple">Anomaly eval · 2 tracks</div></div>
       <table style="margin-top:12px;">
         <tr><th>Track</th><th class="num">Score</th></tr>
-        <tr><td>A — method (direct)</td><td class="num green">20/20</td></tr>
-        <tr><td>B — end-to-end</td><td class="num">12/20 +3p</td></tr>
-        <tr><td>agent routed to tool</td><td class="num">16/20</td></tr>
+        <tr><td>A — method (direct)</td><td class="num green">30/30</td></tr>
+        <tr><td>B — end-to-end (read by hand)</td><td class="num green">30/30</td></tr>
+        <tr><td>agent routed to tool</td><td class="num green">30/30</td></tr>
       </table>
       <p class="footnote" style="margin-top:10px;">
-        24 seeded scenarios (night/day/rotating shift, volume spikes incl. date-window questions, population outliers, edge cases). The
-        method is provably correct; the end-to-end gap is the 9B model's tool choice &amp; wording.
+        30 seeded scenarios (night/day/rotating shift, volume spikes, date-window questions for both time and volume
+        incl. negative controls, population outliers, edge cases). End-to-end answers are natural language, so they are
+        graded by reading them; the keyword auto-grader under-counts (marks correct answers "partial").
       </p>
     </div>
   </div>

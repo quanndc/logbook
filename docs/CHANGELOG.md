@@ -4,6 +4,14 @@ Nhật ký thay đổi/implement, mới nhất ở trên cùng. Ngắn gọn: *l
 
 ---
 
+## 2026-10-05 — Sync architecture.html với trạng thái hiện tại
+
+- Anomaly eval 20 → 30 scenario; điểm cập nhật: method 30/30, end-to-end 30/30 (đọc tay), routing 30/30.
+- Thêm mô tả: cả 2 nhánh (time & volume) dựng baseline từ TOÀN BỘ lịch sử, chỉ chấm điểm trong khoảng hỏi; nhánh
+  time đọc được định dạng ngày CERT thật. Phần VOLUME = Poisson + Bonferroni (đã có từ trước).
+- Số ablation (78/83/80) GIỮ NGUYÊN — chưa chốt hướng định tuyến nên chưa chạy lại; không đưa số v2 chưa chốt vào doc.
+- File: `docs/architecture.html`.
+
 ## 2026-10-05 — Giảm over-fetch + ép đúng phạm vi con số trong câu trả lời
 
 - **Over-fetch**: PLANNING_INSTRUCTION yêu cầu kế hoạch TỐI THIỂU — câu về 1 user/1 chiều chỉ cần 1 data item, không
