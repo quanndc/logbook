@@ -352,7 +352,7 @@
         <span class="pill">multimodal (e.g. rotating shifts) → DBSCAN density clustering</span>
       </div>
       <div class="arrow">↓</div>
-      <div class="stage data-flow"><div class="num">VOLUME</div><div class="label">Per-weekday baseline → Modified Z-score</div><div class="sub">each day's count vs the typical count for that weekday; MeanAD fallback when MAD=0</div></div>
+      <div class="stage data-flow"><div class="num">VOLUME</div><div class="label">Per-weekday baseline → Poisson upper-tail test</div><div class="sub">λ = typical count for that weekday (min 1); flag a day only if P(X ≥ count | λ) &lt; 0.001 / N_days (Bonferroni)</div></div>
       <div class="arrow">↓</div>
       <div class="stage data-flow"><div class="num">POPULATION</div><div class="label">Isolation Forest across all users</div><div class="sub">4 risk signals jointly → percentile rank vs the whole org</div></div>
     </div>
@@ -360,8 +360,8 @@
       Why robust statistics: the Modified Z-score uses the median and MAD, so it is not dragged off by the very
       outlier it is looking for (breakdown point 50%). Hartigan's dip test decides unimodal-vs-multimodal
       objectively, so a legitimate rotating-shift worker is not falsely flagged, while a true one-off deviation
-      still is. Volume anomalies use Modified Z-score directly (a spike is a high outlier, not a second cluster)
-      with Iglewicz &amp; Hoaglin's MeanAD fallback for near-constant counts. See <a href="#refs" style="color:var(--blue)">References</a>.
+      still is. Daily event counts are count data, so volume anomalies use a Poisson upper-tail p-value with Bonferroni
+      correction instead of a z-score (a z-score turns +1 on a very regular user into a huge outlier; Poisson knows 1→3 is normal and 3→40 is not). See <a href="#refs" style="color:var(--blue)">References</a>.
     </p>
   </div>
 
@@ -418,7 +418,7 @@
         <tr><td>agent routed to tool</td><td class="num">16/20</td></tr>
       </table>
       <p class="footnote" style="margin-top:10px;">
-        20 seeded scenarios (night/day/rotating shift, volume spikes, population outliers, edge cases). The
+        24 seeded scenarios (night/day/rotating shift, volume spikes incl. date-window questions, population outliers, edge cases). The
         method is provably correct; the end-to-end gap is the 9B model's tool choice &amp; wording.
       </p>
     </div>
@@ -431,6 +431,8 @@
       <tr><td>Agent loop (reason + act)</td><td>Yao et al., ReAct</td><td>ICLR 2023</td></tr>
       <tr><td>Prompt-injection attack taxonomy &amp; benchmark</td><td>Liu et al., Formalizing &amp; Benchmarking Prompt Injection</td><td>USENIX Security 2024</td></tr>
       <tr><td>Modified Z-score (median/MAD, MeanAD fallback)</td><td>Iglewicz &amp; Hoaglin, <i>How to Detect and Handle Outliers</i></td><td>ASQC 1993 · ISBN 978-0873892476</td></tr>
+      <tr><td>Count anomaly score: upper-tail Poisson probability (volume)</td><td>Turcotte, Moore, Heard &amp; McPhall, Poisson Factorization for Peer-Based Anomaly Detection (adapted; related: Sapegin et al., MSPN 2015, same Poisson family)</td><td>preprint (Los Alamos / Imperial)</td></tr>
+      <tr><td>Multiple-testing correction (Bonferroni, per-day α)</td><td>Dunn, Multiple Comparisons Among Means</td><td>JASA 56(293), 1961</td></tr>
       <tr><td>Unimodality test (cluster-count decision)</td><td>Hartigan &amp; Hartigan, The Dip Test of Unimodality</td><td>Ann. Statist. 1985 · DOI 10.1214/aos/1176346577</td></tr>
       <tr><td>Density clustering (multimodal / rotating-shift case)</td><td>Ester, Kriegel, Sander &amp; Xu, DBSCAN</td><td>KDD 1996</td></tr>
       <tr><td>Population-relative anomaly rank</td><td>Liu, Ting &amp; Zhou, Isolation Forest</td><td>ICDM 2008 · DOI 10.1109/ICDM.2008.17</td></tr>

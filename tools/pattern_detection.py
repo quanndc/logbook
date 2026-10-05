@@ -35,18 +35,37 @@ from typing import Optional
 import numpy as np
 from diptest import diptest
 from sklearn.cluster import DBSCAN
+from scipy.stats import poisson
 from sklearn.ensemble import IsolationForest
 
 MAX_EVENTS_FOR_PATTERN_ANALYSIS = 300  # safety ceiling; see agent.py's DATA COVERAGE rule
 MODIFIED_ZSCORE_THRESHOLD = 3.5  # Iglewicz & Hoaglin (1993)'s recommended cutoff
+# Volume (daily COUNT) analysis: Poisson upper-tail p-value (Turcotte et al. 2016, anomaly
+# score = Pr(Y >= y)), Bonferroni-corrected over the days tested (Dunn 1961).
+VOLUME_ALPHA = 0.001   # family-wise significance level; per-day level = VOLUME_ALPHA / n_days
+LAMBDA_FLOOR = 1.0     # a weekday with a ~0 baseline is not evidence the rate is truly 0
 DIP_TEST_ALPHA = 0.05  # standard significance level for the dip test's p-value
 
 
+# CERT r4.2 stores timestamps as "M/D/YYYY HH:MM:SS" (e.g. "10/21/2010 00:22:06"),
+# while the synthetic eval data uses ISO. Try ISO first, then the CERT format, so the
+# time-of-day analysis works on the real corpus and not only on seeded data.
+_CERT_DT_FORMATS = ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%Y-%m-%d %H:%M:%S")
+
+
 def _parse_dt(value: str) -> Optional[datetime]:
+    if not isinstance(value, str):
+        return None
     try:
         return datetime.fromisoformat(value.replace("Z", ""))
     except (ValueError, AttributeError):
-        return None
+        pass
+    for fmt in _CERT_DT_FORMATS:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def _circular_hour_deviation(hours: np.ndarray) -> np.ndarray:
@@ -137,7 +156,7 @@ def _analyze_time_group(parsed: list) -> dict:
 
 
 def analyze_time_of_day_pattern(events: list, date_field: str = "date",
-                                group_field: str = "activity") -> dict:
+                                group_field: str = "activity", score_days: set = None) -> dict:
     """Finds events whose time-of-day breaks this user's/host's own pattern.
     `events` should already be the FULL matching set for one user/host (see
     agent.py's DATA COVERAGE rule), capped at MAX_EVENTS_FOR_PATTERN_ANALYSIS.
@@ -148,7 +167,12 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
     mixing them would make even a perfectly regular schedule look multimodal
     and defeat the single-baseline test. Analyzing each activity on its own
     keeps the normal case unimodal so the dip test measures real
-    schedule irregularity, not the trivial logon-vs-logoff split."""
+    schedule irregularity, not the trivial logon-vs-logoff split.
+
+    `score_days`: if given (a set of datetime.date), the baseline (typical time +
+    MAD) is still built from ALL events, but only outliers whose date is in this
+    set are reported - so a narrow question ('was X's 15/03 login odd?') is judged
+    against the user's full history, not against that one day alone."""
     events = events[:MAX_EVENTS_FOR_PATTERN_ANALYSIS]
     parsed = [(e, _parse_dt(e.get(date_field, ""))) for e in events]
     parsed = [(e, dt) for e, dt in parsed if dt is not None]
@@ -172,6 +196,14 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
         group_results[gname] = gr
         for o in gr["outliers"]:
             all_outliers.append({**o, "activity": gname})
+
+    # Baseline is built from the full history above; now keep only the outliers that
+    # fall inside the asked window (if any). The typical_time / MAD stay as computed.
+    if score_days is not None:
+        for gr in group_results.values():
+            if "outliers" in gr:
+                gr["outliers"] = [o for o in gr["outliers"] if o["date"][:10] in score_days]
+        all_outliers = [o for o in all_outliers if o["date"][:10] in score_days]
 
     # Human-facing summary: plain clock times (HH:MM), plain dates, no internal
     # statistical terms (baseline / dip p / z-score / method names stay only in
@@ -213,7 +245,8 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
     )
     # Worked chain with the ACTUAL numbers, for the UI.
     computation = [
-        f"Step 1 — Data: {len(parsed)} events for this user from Elasticsearch"
+        f"Step 1 — Data: {len(parsed)} events from the user's full history form the baseline"
+        + (f"; only events on {', '.join(sorted(score_days))} are scored" if score_days else "")
         + (", split by activity type (each analysed separately)." if has_groups else "."),
     ]
     for g, gr in group_results.items():
@@ -258,13 +291,18 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
 
 
 def analyze_daily_volume_pattern(events: list = None, date_field: str = "date",
-                                 daily_counts: dict = None) -> dict:
+                                 daily_counts: dict = None, score_days: set = None) -> dict:
     """Finds DAYS whose event COUNT is unusual relative to this user's/host's
     own typical count for that day of the week - a distinct question from
     'is this one event's time unusual' (use analyze_time_of_day_pattern for that).
 
     Pass EITHER `daily_counts` ({date: count}, preferred - computed by an ES
-    aggregation so every day is counted with no cap) OR raw `events`."""
+    aggregation so every day is counted with no cap) OR raw `events`.
+
+    `score_days`: if given, the baseline (lambda per weekday) is built from ALL
+    days in `daily_counts` (the user's full history) but only these days are
+    scored/reported. This keeps a narrow question ("what about 23/03?") from
+    being judged against a one-day baseline."""
     if daily_counts is not None:
         counts_by_day = dict(daily_counts)
     else:
@@ -282,101 +320,86 @@ def analyze_daily_volume_pattern(events: list = None, date_field: str = "date",
     for day, count in counts_by_day.items():
         by_weekday[day.weekday()].append((day, count))
 
-    # Seasonal baseline: each day's residual = its count minus the MEDIAN
-    # count for that same weekday (e.g. every Monday compared only to other
-    # Mondays) - the lightweight, explainable equivalent of the weekly
-    # seasonal component in Seasonal-Hybrid ESD-style decomposition.
-    residuals, day_lookup = [], []
+    # Daily counts are COUNT data, so the natural model is Poisson, not a
+    # continuous-data z-score (which blows up +1 into "8x the wiggle" when a
+    # user is very regular). lambda = this user's typical count for the SAME
+    # weekday (median, robust to a few spikes), floored at LAMBDA_FLOOR so a
+    # weekday with zero history is not treated as "rate exactly 0".
+    # Anomaly score = upper-tail probability Pr(X >= count | lambda), as in
+    # Turcotte et al. (2016); Bonferroni (Dunn 1961) corrects for testing every day.
+    _wd_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    rows = []  # (day, count, weekday_median, lambda, p)
     for weekday, day_counts in by_weekday.items():
         counts = np.array([c for _, c in day_counts])
-        baseline = np.median(counts)
+        med = float(np.median(counts))
+        lam = max(med, LAMBDA_FLOOR)
         for (day, count) in day_counts:
-            residuals.append(count - baseline)
-            day_lookup.append((day, count, baseline))
-
-    # Volume (daily count) uses Modified Z-score DIRECTLY, not the dip-test ->
-    # DBSCAN routing that time-of-day analysis uses. A daily-count spike is a
-    # high outlier against one typical level, not one of several legitimate
-    # "clusters" (the rotating-shift case that justifies DBSCAN for TIME data).
-    # Running DBSCAN here is actively harmful: two similar spikes would form
-    # their own 2-point "cluster" (min_samples) and escape detection, and ±1
-    # integer jitter would be over-split. Modified Z-score with the MeanAD
-    # fallback (see _modified_zscore) handles both correctly.
-    residuals_arr = np.array(residuals, dtype=float)
-    method = "modified_zscore"
-    scores = _modified_zscore(residuals_arr)
+            rows.append((day, count, med, lam, float(poisson.sf(count - 1, lam))))
+    baseline_days = len(rows)
+    if score_days is not None:
+        rows = [r for r in rows if r[0] in score_days]
+    n_tests = len(rows)
+    if n_tests == 0:
+        return {"method": "insufficient_data", "summary": "No days in the requested window to analyze."}
+    alpha = VOLUME_ALPHA / n_tests
+    method = "poisson_tail"
     # Only upward deviations matter for volume anomalies (an unusually BUSY day,
     # e.g. mass file copy/exfiltration); a quiet day is not a security signal.
-    is_outlier = (scores >= MODIFIED_ZSCORE_THRESHOLD)
+    flagged = [r for r in rows if r[4] < alpha and r[1] > r[3]]
 
-    # Capture the scale actually used by _modified_zscore, so the shown arithmetic
-    # matches the reported M exactly.
-    _med_r = float(np.median(residuals_arr))
-    _mad = float(np.median(np.abs(residuals_arr - _med_r)))
-    if _mad > 0:
-        scale_val, scale_label = _mad, f"MAD={_mad:.2f}"
-        divisor = _mad / 0.6745  # so M = (resid - med)/divisor
-    else:
-        _meanad = float(np.mean(np.abs(residuals_arr - _med_r))) or 1e-9
-        scale_val, scale_label = _meanad, f"MeanAD={_meanad:.2f}"
-        divisor = 1.253314 * _meanad
-
-    _wd_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     outliers = [
-        {"date": day.isoformat(), "count": count, "typical_for_that_weekday": baseline,
-         "weekday": _wd_names[day.weekday()], "zscore": round(float(score), 1)}
-        for (day, count, baseline), score, flag in zip(day_lookup, scores, is_outlier) if flag
+        {"date": day.isoformat(), "count": count, "typical_for_that_weekday": lam,
+         "weekday": _wd_names[day.weekday()], "p_value": p}
+        for (day, count, med, lam, p) in flagged
     ]
     outliers.sort(key=lambda o: o["date"])
 
     n_events = int(sum(counts_by_day.values()))
-    # Compact view of the raw daily counts so the reader sees the input numbers.
     _all_counts = sorted(counts_by_day.items())
     _counts_preview = ", ".join(f"{d.strftime('%m-%d')}={c}" for d, c in _all_counts[:8])
-    _resid_abs = sorted(round(abs(r - _med_r), 1) for r in residuals_arr)
     computation = [
-        f"Step 1 — Data: {n_events} events for this user from Elasticsearch, counted into {len(day_lookup)} daily totals.",
-        f"Step 2 — Daily counts (first days): {_counts_preview}, ...  (most days are low; one is not).",
+        f"Step 1 — Data: {n_events} events over the user's full history ({baseline_days} active days) form the baseline; "
+        f"{n_tests} day(s) in the asked period are scored.",
+        f"Step 2 — Daily counts (first days): {_counts_preview}, ...",
+        f"Step 3 — Significance bar: {n_tests} days are tested, so each day must have probability below "
+        f"α = {VOLUME_ALPHA} / {n_tests} = {alpha:.1e} to count as unusual (Bonferroni correction).",
     ]
-    for o in outliers[:5]:
-        wd = o["weekday"]
-        same_wd = sorted(c for (day, c) in counts_by_day.items() if _wd_names[day.weekday()] == wd)
-        resid = o["count"] - o["typical_for_that_weekday"]
-        computation.append(
-            f"Step 3 — Baseline for {o['date']} ({wd}): all {wd}s had counts {same_wd} "
-            f"→ median = {o['typical_for_that_weekday']:.0f} (that is this user's 'normal' {wd})."
-        )
-        computation.append(
-            f"Step 4 — This day = {o['count']} → difference from normal = {o['count']} − "
-            f"{o['typical_for_that_weekday']:.0f} = {resid:+.0f}."
-        )
-        computation.append(
-            f"Step 5 — Spread: most days sit on their weekday-median (difference 0); the middle of all "
-            f"|differences| is {scale_label} (this is how much a day normally wiggles)."
-        )
-        computation.append(
-            f"Step 6 — Robust z-score M = 0.6745 × (difference) / {scale_label.split('=')[0]} "
-            f"= 0.6745 × {resid:.0f} / {scale_val:.2f} = {o['zscore']}."
-        )
-        computation.append(
-            f"Step 7 — {o['zscore']} ≥ {MODIFIED_ZSCORE_THRESHOLD} ⇒ this day is flagged UNUSUAL "
-            f"(it is ~{abs(o['zscore']):.0f}× the normal daily wiggle)."
-        )
-    if not outliers:
-        computation.append("No day's count was far enough above its weekday median to cross the threshold "
-                           f"(spread {scale_label}); nothing flagged.")
+
+    def _explain(day, count, med, lam, p, verdict_flag):
+        wd = _wd_names[day.weekday()]
+        same_wd = sorted(c for (d, c) in counts_by_day.items() if d.weekday() == day.weekday())
+        floor_note = f" (raised to the minimum {LAMBDA_FLOOR:g})" if lam > med else ""
+        return [
+            f"Step 4 — {day.isoformat()} ({wd}): all {wd}s had counts {same_wd} → typical λ = median = {med:g}{floor_note}.",
+            f"Step 5 — Chance of seeing {count} or more events on a day when about {lam:g} is normal: "
+            f"P(X ≥ {count} | λ={lam:g}) = {p:.2e}.",
+            (f"Step 6 — {p:.2e} < α={alpha:.1e} ⇒ too unlikely to be chance ⇒ flagged UNUSUAL."
+             if verdict_flag else
+             f"Step 6 — {p:.2e} ≥ α={alpha:.1e} ⇒ this is within normal random variation ⇒ NOT flagged."),
+        ]
+
+    for (day, count, med, lam, p) in sorted(flagged, key=lambda r: r[0])[:5]:
+        computation.extend(_explain(day, count, med, lam, p, True))
+    if not flagged:
+        top = min((r for r in rows if r[1] > r[3]), key=lambda r: r[4], default=None)
+        if top is not None:
+            computation.append("Closest call (busiest day relative to its weekday norm):")
+            computation.extend(_explain(*top, False))
+        else:
+            computation.append("No day exceeded its weekday norm; nothing flagged.")
 
     method_explanation = (
-        "Factor analysed: number of events per day. Each day's count is compared to the median count "
-        "for the SAME weekday (every Monday vs other Mondays), then Modified Z-score flags spikes: "
-        f"M = 0.6745·(count − median)/MAD, flagged when M ≥ {MODIFIED_ZSCORE_THRESHOLD} "
-        "(MeanAD fallback when MAD = 0). Only upward spikes are flagged (a busy day), not quiet days."
+        "Factor analysed: number of events per day (count data). λ = the user's typical count for that same "
+        "weekday (median, minimum 1). Each day gets P = Pr(X ≥ count | Poisson(λ)); a day is flagged only if "
+        f"P < α = {VOLUME_ALPHA}/N_days (Bonferroni). Only upward spikes count. "
+        "Refs: Turcotte et al. 2016 (Poisson upper-tail anomaly score); Dunn 1961 (Bonferroni)."
     )
     return {
         "method": method,
         "method_explanation": method_explanation,
         "computation": computation,
-        "n_days_analyzed": len(day_lookup),
+        "n_days_analyzed": n_tests,
+        "baseline_days": baseline_days,
         "n_outlier_days": len(outliers),
         "outlier_days": outliers[:20],
         "summary": (

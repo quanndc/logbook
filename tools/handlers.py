@@ -86,13 +86,48 @@ def _run_search(index: str, must: list, size: int = 50, sort_field: str = "date"
     return [h["_source"] for h in resp["hits"]["hits"]], resp["hits"]["total"]["value"]
 
 
-def _result(total: int, docs: list):
+_EVENT_TYPE_MEANING = {
+    "logon": "logon/logoff sessions",
+    "device": "USB device connect/disconnect events",
+    "file": "files copied to removable media",
+    "email": "emails",
+    "http": "web-browsing events",
+}
+
+
+def _empty_result_hint(user: Optional[str], event_type: str) -> str:
+    """Why a query came back empty and where else this user DOES have data.
+
+    A model that asks the wrong log type (e.g. USB connect events when the user's
+    removable-media activity lives in the file log) otherwise reads '0 events' as
+    'no such activity at all'. Listing the user's real data across every log type,
+    ignoring any date filter, lets it notice the mismatch and try the right one."""
+    if not user:
+        return ""
+    es = get_client()
+    counts = {}
+    for et, idx in _EVENT_TYPE_INDEX.items():
+        counts[et] = es.count(index=idx, body={"query": {"term": {"user": user}}})["count"]
+    if not any(counts.values()):
+        return (f" NOTE: user '{user}' has no records in ANY log type - check that the user id is correct.")
+    have = "; ".join(f"{et} = {_EVENT_TYPE_MEANING[et]}: {n} events" for et, n in counts.items() if n)
+    here = counts.get(event_type, 0)
+    lead = (f" NOTE: this {event_type} query matched 0 events"
+            + (f", although user '{user}' has {here} {event_type} events overall (outside the requested filters)."
+               if here else "."))
+    return (lead + f" Data this user DOES have, over all dates: {have}. "
+            "If another log type matches the question better, query that one instead of concluding there is no activity.")
+
+
+def _result(total: int, docs: list, user: Optional[str] = None, event_type: Optional[str] = None):
     """Standard shape for every search_* tool result. `summary` spells out the true
     count in plain language, because a 9B model reasoning over a JSON blob tends to
     just count the (possibly truncated) `events` list instead of reading the
     `total_matched` field - putting the number in a sentence fixes that."""
     if total == 0:
         summary = "Found a TOTAL OF 0 matching events (no matching events were found)."
+        if user and event_type:
+            summary += _empty_result_hint(user, event_type)
     elif total > len(docs):
         summary = f"Found a TOTAL OF {total} matching events (the 'events' list below shows only the first {len(docs)} sample records, NOT all of them - use the number {total} when answering)."
     else:
@@ -126,7 +161,7 @@ def search_logon_events(user: Optional[str] = None, start_time: Optional[str] = 
         # accurate even when a user has more logons than fit in one page of results.
         must.append({"script": _OFF_HOURS_SCRIPT})
     docs, total = _run_search("insider-logon", must, size=limit, offset=offset)
-    return _result(total, docs)
+    return _result(total, docs, user=user, event_type="logon")
 
 
 def search_device_events(user: Optional[str] = None, start_time: Optional[str] = None,
@@ -138,7 +173,7 @@ def search_device_events(user: Optional[str] = None, start_time: Optional[str] =
     if tf:
         must.append(tf)
     docs, total = _run_search("insider-device", must, size=limit, offset=offset)
-    return _result(total, docs)
+    return _result(total, docs, user=user, event_type="device")
 
 
 def search_file_events(user: Optional[str] = None, start_time: Optional[str] = None,
@@ -155,7 +190,7 @@ def search_file_events(user: Optional[str] = None, start_time: Optional[str] = N
     if tf:
         must.append(tf)
     docs, total = _run_search("insider-file", must, size=limit, exclude_source=["content"], offset=offset)
-    return _result(total, docs)
+    return _result(total, docs, user=user, event_type="file")
 
 
 def search_email_events(user: Optional[str] = None, start_time: Optional[str] = None,
@@ -180,7 +215,7 @@ def search_email_events(user: Optional[str] = None, start_time: Optional[str] = 
             "params": {"min": min_attachments},
         }}})
     docs, total = _run_search("insider-email", must, size=limit, exclude_source=["content"], offset=offset)
-    return _result(total, docs)
+    return _result(total, docs, user=user, event_type="email")
 
 
 def search_http_events(user: Optional[str] = None, start_time: Optional[str] = None,
@@ -195,7 +230,7 @@ def search_http_events(user: Optional[str] = None, start_time: Optional[str] = N
     if tf:
         must.append(tf)
     docs, total = _run_search("insider-http", must, size=limit, exclude_source=["content"], offset=offset)
-    return _result(total, docs)
+    return _result(total, docs, user=user, event_type="http")
 
 
 def get_ldap_record(user: str):
@@ -304,31 +339,64 @@ def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time
         must.append(tf)
 
     if analysis == "volume":
-        # Volume only needs per-day COUNTS, so use a date_histogram aggregation to
-        # get EVERY day exactly - no raw-event fetch, no 300-cap truncation.
-        daily = _daily_counts(index, must)
+        # The BASELINE comes from the user's FULL history (so a narrow question such
+        # as "what about 23/03?" is not judged against a one-day baseline); only the
+        # days inside the asked window are scored. date_histogram aggregation = every
+        # day exactly, no raw-event fetch, no 300-cap truncation.
+        daily = _daily_counts(index, [{"term": {"user": user}}])
         if not daily:
             return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
-                    "summary": f"No {event_type} events found for user {user}; nothing to analyze."}
-        result = PD.analyze_daily_volume_pattern(daily_counts=daily)
+                    "summary": f"No {event_type} events found for user {user}; nothing to analyze."
+                               + _empty_result_hint(user, event_type)}
+        score_days = None
+        dt_s = _parse_datetime(start_time, end_of_day=False)
+        dt_e = _parse_datetime(end_time, end_of_day=True)
+        if dt_s and dt_e and dt_s > dt_e:
+            dt_s, dt_e = dt_e, dt_s
+        if dt_s or dt_e:
+            score_days = {d for d in daily
+                          if (not dt_s or d >= dt_s.date()) and (not dt_e or d <= dt_e.date())}
+            if not score_days:
+                return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
+                        "summary": f"No {event_type} events for user {user} in that period; nothing to analyze."}
+        result = PD.analyze_daily_volume_pattern(daily_counts=daily, score_days=score_days)
         result["user"] = user
         result["event_type"] = event_type
-        result["total_matched"] = sum(daily.values())
+        result["total_matched"] = sum(c for d, c in daily.items() if score_days is None or d in score_days)
         return result
 
-    # Time analysis needs individual timestamps, so fetch raw events (capped).
+    # Time analysis needs individual timestamps, so fetch raw events (capped). Like the
+    # volume branch, the BASELINE comes from the user's FULL history (no date filter) so a
+    # narrow question ("was the 15/03 login odd?") is judged against the user's normal
+    # schedule, not against that single day. Only events inside the asked window are scored.
     cap = PD.MAX_EVENTS_FOR_PATTERN_ANALYSIS
-    docs, total = _run_search(index, must, size=cap, sort_field=_EVENT_TYPE_SORT.get(event_type, "date"))
+    base_must = [{"term": {"user": user}}]
+    docs, total = _run_search(index, base_must, size=cap, sort_field=_EVENT_TYPE_SORT.get(event_type, "date"))
+    score_days = None
+    if tf is not None:
+        # Guarantee the window's own events are present even if the cap truncated them,
+        # then score only those days.
+        win_docs, _ = _run_search(index, must, size=cap, sort_field=_EVENT_TYPE_SORT.get(event_type, "date"))
+        seen = {d.get("id") or (d.get("user"), d.get("date")) for d in docs}
+        for d in win_docs:
+            if (d.get("id") or (d.get("user"), d.get("date"))) not in seen:
+                docs.append(d)
+        score_days = {d.get("date", "")[:10] for d in win_docs if d.get("date")}
     if not docs:
         return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
-                "summary": f"No {event_type} events found for user {user}; nothing to analyze."}
-    result = PD.analyze_time_of_day_pattern(docs)
+                "summary": f"No {event_type} events found for user {user}; nothing to analyze."
+                           + _empty_result_hint(user, event_type)}
+    if score_days is not None and not score_days:
+        return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
+                "summary": f"No {event_type} events for user {user} in that period; nothing to analyze."
+                           + _empty_result_hint(user, event_type)}
+    result = PD.analyze_time_of_day_pattern(docs, score_days=score_days)
     result["user"] = user
     result["event_type"] = event_type
     result["total_matched"] = total
     if total > cap:
-        result["summary"] = (f"NOTE: user has {total} {event_type} events but analysis used the first "
-                             f"{cap} (safety cap) - findings may be incomplete. ") + result["summary"]
+        result["summary"] = (f"NOTE: user has {total} {event_type} events but the baseline used {cap} "
+                             f"(safety cap) - the typical time may be approximate. ") + result["summary"]
     return result
 
 

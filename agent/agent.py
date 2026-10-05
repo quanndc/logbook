@@ -110,6 +110,11 @@ FINAL_ANSWER_INSTRUCTION = (
     "'percentile', 'unimodal', 'DBSCAN', 'isolation forest', or decimal hours like '9.25h' (write '09:15').\n"
     "- Cite concrete figures (times, users, counts) from the data above as evidence, "
     "never fabricate information not present in the data. If the data is empty, say clearly that nothing was found.\n"
+    "- SCOPE OF EACH NUMBER: every figure belongs to the exact scope its data block states - a count for ONE day, a "
+    "whole-history total, an off-hours total, a population rank. NEVER re-attach a number to a narrower scope than the "
+    "data gives it: e.g. if the data says the user has 55 off-hours logons in total, do NOT write '55 logons on that "
+    "day'. If you are unsure what a number refers to, state it with the exact label the data uses, or leave it out. "
+    "Do NOT add comparative flourishes the data does not support (e.g. 'more than all other users combined').\n"
     "- IMPORTANT: if a data block has a line starting with 'Found a TOTAL OF X matching events...', that number X IS "
     "the EXACT TOTAL for that block - you MUST use that exact number X when answering a question about the count for "
     "that block. The accompanying sample records are for illustration only (there may be fewer than X of them) - do "
@@ -123,7 +128,11 @@ PLANNING_INSTRUCTION = (
     "Analyze the question below and list the DATA ITEMS NEEDED to fully answer every part of the question. "
     "One item per line, each starting with '-', short and clear "
     "(e.g. '- Who logged in off-hours the most during that period', '- That person's insider threat risk score'). "
-    "ONLY list the data needed, do NOT answer the question yourself, do NOT explain further, use NO markdown other than '-'.\n\n"
+    "ONLY list the data needed, do NOT answer the question yourself, do NOT explain further, use NO markdown other than '-'.\n"
+    "Keep the plan MINIMAL: list only items the question actually requires. If the question is about ONE user's ONE "
+    "activity (e.g. their logon timing, or their file volume), a single data item is usually enough - do NOT add the "
+    "user's risk score or their rank against the whole population unless the question explicitly asks how they compare "
+    "to others or asks for an overall risk figure. Extra unrequested items bring in numbers that muddle the answer.\n\n"
     "QUESTION: {question}"
 )
 
@@ -216,19 +225,26 @@ def _has_explicit_date_window(question: str) -> bool:
 def _has_anomaly_intent(question: str) -> bool:
     """Fast keyword fallback (used only if the LLM classifier call fails)."""
     low = question.lower()
-    if _has_explicit_date_window(question):
-        return False  # scoped count question, not a baseline-anomaly question
+    # A date window does not make an "is it unusual?" question a plain count question.
     return any(w in low for w in _ANOMALY_INTENT_WORDS)
 
 
 _INTENT_CLASSIFIER_PROMPT = (
     "You are an intent classifier for a log-investigation assistant. Decide whether the user's question "
-    "is asking whether a specific user's or host's behaviour is UNUSUAL / ANOMALOUS / IRREGULAR relative "
-    "to that entity's OWN normal pattern (e.g. 'does user X have any unusual login behaviour', "
-    "'did Y act abnormally', 'is this host behaving strangely'), in ANY language and EVEN IF WORDS ARE "
-    "MISSPELLED.\n"
-    "Answer NO if the question is instead a plain count/lookup or is scoped to an explicit date window "
-    "('how many USB events between 23/10 and 29/10', 'who logged in on 2010-10-23', 'what is X's risk score').\n"
+    "asks if a specific user's or host's behaviour is UNUSUAL / ANOMALOUS / ABNORMAL / IRREGULAR - an odd "
+    "time, an unusually large or small amount, anything out of the ordinary - relative to that entity's OWN "
+    "normal pattern (e.g. 'does user X have any unusual login behaviour', 'did Y act abnormally', "
+    "'did X copy an unusually large number of files', 'is this host behaving strangely'), in ANY language "
+    "and EVEN IF WORDS ARE MISSPELLED.\n"
+    "A date or date range in the question does NOT change this: asking whether something was unusual ON a "
+    "given day or WITHIN a given period is still YES (e.g. 'on March 23, did user X copy an unusually large "
+    "number of files?').\n"
+    "Answer NO when the question does not ask whether something is unusual, but is a plain count, list, "
+    "ranking or lookup (e.g. 'how many USB events between 23/10 and 29/10', 'who logged in on 2010-10-23', "
+    "'list the files X copied', 'what is X's risk score'). Also answer NO when the question itself states a "
+    "FIXED criterion to check instead of asking what is unusual for this entity (e.g. 'did X log in outside "
+    "business hours', 'after 7pm', 'more than 50 files'): that is a plain filter, not a comparison with the "
+    "entity's own normal pattern.\n"
     "Reply with EXACTLY one word: YES or NO.\n\n"
     "QUESTION: {question}"
 )

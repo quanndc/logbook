@@ -29,7 +29,9 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "search_device_events",
-            "description": "Find removable storage device (USB) connect/disconnect events for a user. Use for questions about USB/removable media.",
+            "description": ("Find USB device CONNECT/DISCONNECT events for a user (a device being plugged in or removed). "
+                        "This does NOT contain the files copied to the device - for files copied to removable media "
+                        "use search_file_events."),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -192,7 +194,7 @@ TOOLS = [
                 "question asks whether a user's behavior is unusual/abnormal/irregular, or asks to find "
                 "outliers/anomalies in their logon, device, file, email, or web activity, especially when "
                 "the question does NOT give a specific threshold. It fetches the user's full history and "
-                "runs robust statistics (Hartigan dip test -> Modified Z-score or DBSCAN). "
+                "runs robust statistics (time-of-day: Hartigan dip test -> Modified Z-score or DBSCAN; daily volume: Poisson upper-tail test). "
                 "analysis='time' finds events at an unusual TIME-OF-DAY for this user (e.g. a day-shift login "
                 "from someone who normally works nights - which a fixed off-hours filter would MISS). "
                 "analysis='volume' finds DAYS with an unusual NUMBER of events for that weekday."
@@ -202,7 +204,11 @@ TOOLS = [
                 "properties": {
                     "user": {"type": "string"},
                     "event_type": {"type": "string", "enum": ["logon", "device", "file", "email", "http"],
-                                   "description": "which activity to analyze"},
+                                   "description": ("which log to analyze: logon = logon/logoff sessions; device = USB connect/disconnect events; "
+                                                "file = files copied to removable media (each record is one file copy); "
+                                                "email = emails; http = web browsing. If the result says there are no "
+                                                "events, it lists the other logs this user does have - then try the "
+                                                "one that fits the question.")},
                     "analysis": {"type": "string", "enum": ["time", "volume"],
                                  "description": "'time' = unusual time-of-day; 'volume' = unusual daily count. Default 'time'."},
                     "start_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},

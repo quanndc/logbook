@@ -46,12 +46,89 @@ Mỗi mục: *công thức/cách hoạt động · vai trò trong hệ thống �
   ```
   Nếu dùng MAD≈0 cố định thì một lệch ±1 tầm thường cũng thành "vô cùng bất thường" → false positive.
   Đây chính là fallback Iglewicz-Hoaglin khuyến nghị cho đúng tình huống này.
-- **Vai trò**: bắt điểm lệch xa baseline khi dữ liệu là 1 cụm (cả time-of-day lẫn volume).
+- **Vai trò**: bắt điểm lệch xa baseline khi dữ liệu là 1 cụm — **chỉ cho time-of-day** (dữ liệu liên tục).
+  Volume (dữ liệu đếm) đã chuyển sang Poisson, xem mục 2b.
 - **Vì sao chọn**: dùng **median/MAD** nên **không bị kéo lệch bởi chính outlier** cần tìm
   (breakdown point 50%) — mạnh hơn z-score dùng mean/stddev.
 - **Code**: `_modified_zscore()`, `MODIFIED_ZSCORE_THRESHOLD = 3.5`.
 - **Nguồn**: Iglewicz & Hoaglin (1993), *How to Detect and Handle Outliers*, ASQC Quality Press,
   ISBN 978-0873892476.
+
+## 2b. Poisson upper-tail + Bonferroni — volume (số lần/ngày)
+
+- **Công thức**: với mỗi ngày, `λ = median` số đếm của **cùng thứ trong tuần** (tối thiểu `LAMBDA_FLOOR = 1`),
+  điểm bất thường là xác suất đuôi trên:
+  ```
+  p = P(X ≥ count | X ~ Poisson(λ))        flag nếu  p < α = 0.001 / N_ngày   (và count > λ)
+  ```
+- **Vai trò**: mọi câu hỏi về **số lượng/ngày** (file, email, USB, http, logon) đều đi qua đây.
+- **Vì sao đổi từ Modified Z-score**: số đếm là dữ liệu *count*, không phải liên tục. Với user cực đều
+  (1 logon/ngày → MeanAD = 0.10), lệch +1 cũng cho M = 7.7 ≥ 3.5 → báo nhầm "2 logon vs 1" là bất thường
+  (lỗi thật thấy ở WSG0738). Poisson tự biết 1→3 là thường (p ≈ 8%) còn 3→40 là bất khả thi (p ≈ 10⁻²⁸),
+  **không cần ngưỡng đếm tự chế** (5/10/20).
+- **Floor λ**: weekday chưa từng có hoạt động (median 0) không có nghĩa tỉ lệ thật bằng 0; nếu để λ = 0 thì
+  mọi count ≥ 1 đều "bất khả thi". Floor λ ≥ 1 chặn điều này (lựa chọn thiết kế, không lấy từ paper).
+- **Bonferroni**: kiểm tra N ngày cùng lúc → chia α cho N để giữ xác suất báo nhầm tổng thể.
+- **Vì sao chọn α = 0.001 (để ghi vào paper)** — KHÔNG có nghiên cứu nào chứng minh 0.001 là con số đúng cho bài
+  toán này; đây là tham số do ta chọn, có cách diễn giải như sau:
+  - Bonferroni: nếu mỗi ngày dùng mức `α/N` thì xác suất user **không có gì bất thường** mà vẫn bị báo ít nhất
+    1 ngày trong cả khoảng thời gian ≤ α (family-wise error rate).
+  - Với α = 0.001: ≤ 0.1% user bình thường bị báo nhầm → trung bình khoảng **1 user / 1000 user** (CERT r4.2 có
+    ~1000 user ⇒ kỳ vọng ~1 báo nhầm cho cả tổ chức mỗi lần quét).
+  - Nên α được chọn theo **ngân sách báo động nhầm** mà nhà điều tra chấp nhận được; 0.001 là mức nghiêm, hợp với
+    việc điều tra cần ít báo động nhầm. Mức 0.05 phổ biến trong thống kê cổ điển (Fisher) nhưng sẽ cho ~50 user
+    báo nhầm / 1000 user — quá nhiều cho anomaly detection.
+  - **Việc còn lại**: phân tích độ nhạy (α = 0.01 / 0.001 / 0.0001) trên dữ liệu có nhãn (CERT insider labels).
+- **Baseline = TOÀN BỘ lịch sử của user, chỉ chấm điểm các ngày trong khoảng được hỏi** (đã làm). Trước đó baseline
+  chỉ lấy từ khoảng được hỏi → hỏi 1 ngày/1 tuần thì mỗi thứ chỉ có 1 điểm, spike 40 file bị coi là "bình thường"
+  (báo an toàn khi không an toàn). Chọn "toàn bộ" thay vì "N tuần liền trước" để **không thêm con số tự chọn**; chi
+  phí tính toán không đáng kể (ES trả 1 số/ngày, ~500 dòng cho 17 tháng).
+- **TODO (để sau)**: (a) độ nhạy α và floor λ (0.5 / 1 / 2) trên CERT có nhãn — không thể suy ra bằng lý thuyết;
+  (b) nghiên cứu cách xử lý Bonferroni phụ thuộc số ngày được hỏi (xem rủi ro #6).
+
+**Rủi ro / hạn chế của nhánh volume (ghi vào Limitations của paper)**
+1. **Đổi thói quen / đổi vai trò (concept drift)**: baseline từ toàn bộ lịch sử bị lịch sử cũ kéo lệch → có thể
+   bỏ sót hoặc báo nhầm sau khi user đổi công việc. Median chống chịu một phần. Hướng sau: cửa sổ trượt hoặc phát
+   hiện điểm đổi (change-point) — cần thêm tham số, chưa làm.
+2. **Ngày không có sự kiện nào KHÔNG được đếm** (ES `min_doc_count=1`) → λ là "mức của ngày CÓ hoạt động", không
+   phải mức trung bình mọi ngày; với user hoạt động thưa, một ngày hoạt động bình thường có thể bị coi là bình thường
+   dù hiếm khi xảy ra.
+3. **Lịch sử ngắn** → mỗi thứ ít điểm, median dao động; chưa có ngưỡng "tối thiểu bao nhiêu ngày" (sẽ là 1 con số
+   tự chọn nữa).
+4. **Baseline bị nhiễm** nếu ≥ 50% số ngày của một thứ là spike (breakdown point 50% của median).
+5. **Poisson giả định phương sai = trung bình**; dữ liệu thật thường tản hơn → có thể nhạy hơn thực tế.
+6. **Bonferroni phụ thuộc số ngày được chấm — CẦN NGHIÊN CỨU THÊM**: ngưỡng mỗi ngày là α/N với N = số ngày được
+   hỏi, nên cùng một bằng chứng cho kết quả khác nhau tùy câu hỏi rộng hay hẹp. Ví dụ λ = 3.5, một ngày có 12 sự
+   kiện (p = 2.9e-4): hỏi riêng ngày đó (N=1, ngưỡng 1.0e-3) → flag; hỏi cả tháng (N=28, ngưỡng 3.6e-5) → không flag.
+   Chỉ ảnh hưởng ngày sát ngưỡng (với λ=3.5: khoảng 11–14 sự kiện); spike lớn (vd 40, p=2e-28) và ngày bình thường
+   không bị ảnh hưởng. Về mặt thống kê là nhất quán (tỉ lệ báo nhầm của cả cuộc điều tra ≤ α) nhưng gây kết quả
+   không ổn định giữa các câu hỏi. Chưa kiểm tra bằng thực nghiệm. Hướng cần nghiên cứu: (a) giữ Bonferroni và nêu
+   rõ trong Limitations; (b) dùng ngưỡng cố định theo số ngày của baseline (ổn định hơn, nhưng lỏng hơn khi hỏi ít
+   ngày); (c) kiểm soát FDR thay vì FWER. Chưa chọn.
+7. **Tham số chọn tay**: α = 0.001, floor λ = 1, nhóm theo thứ-trong-tuần (chưa so với tháng/cửa sổ trượt); chưa có
+   phân tích độ nhạy trên dữ liệu có nhãn.
+8. **Nhánh time (giờ đăng nhập) vẫn dựng baseline chỉ từ khoảng được hỏi** và bị giới hạn 300 sự kiện → hỏi 1
+   ngày thì không có giờ "thường lệ" để so. Chưa sửa.
+9. **Chỉ 1 chiều (số đếm/ngày)**; không bắt tổ hợp nhiều tín hiệu hay chuỗi hành vi.
+- **Giới hạn đã biết**: nếu ≥ 50% số ngày của một thứ là spike thì median (λ) bị kéo lên, p của các spike
+  yếu hơn nhích lại gần ngưỡng (test: spike 62 vs λ=33 → p = 4e-6, vẫn qua α = 3.6e-5 nhưng sát). Poisson
+  giả định phương sai = trung bình; dữ liệu tản hơn (overdispersed) thì có thể nhạy hơn thực tế.
+- **Code**: `analyze_daily_volume_pattern()`, `VOLUME_ALPHA`, `LAMBDA_FLOOR`.
+- **Nguồn**:
+  - Turcotte, Moore, Heard & McPhall, *Poisson Factorization for Peer-Based Anomaly Detection* (preprint,
+    Los Alamos / Imperial; anomaly score = upper-tail probability `Pr(Y ≥ y)` dưới mô hình Poisson).
+    File: `paper/23_PoissonFactorization_PeerAnomaly_Spiral.pdf`. *Paper ước lượng λ bằng factorization theo
+    nhóm đồng nghiệp; ta dùng median theo thứ — phiên bản rút gọn, không phải bản sao.*
+  - Sapegin et al., *Poisson-Based Anomaly Detection for Identifying Malicious User Behaviour*, MSPN 2015,
+    LNCS 9395, pp. 134–150. File: `paper/26_PoissonBased_Sapegin_MSPN2015.pdf`. **Chỉ là cơ sở "Poisson mô hình
+    hóa số lần logon" (cùng họ), KHÔNG phải bản triển khai của paper này.** Paper dùng: đếm theo khoảng 15 phút
+    trên mỗi {nhóm user, máy}, λ = trung bình, so **xác suất điểm** `P(x)=e^-λ·λ^x/x!` với ngưỡng, kiểm tra nhóm
+    trước rồi mới tới từng user, ngưỡng tự chọn bằng elbow method. Ta khác ở cả 5 điểm: đếm theo ngày, theo từng
+    user, λ = median theo thứ, xác suất **đuôi trên** (theo Turcotte), ngưỡng Bonferroni (theo Dunn).
+  - Dunn (1961), *Multiple Comparisons Among Means*, JASA 56(293):52–64 (nguồn hiệu chỉnh Bonferroni).
+    File: `paper/24_Dunn_MultipleComparisons_JASA1961.pdf`.
+
+---
 
 ## 3. DBSCAN — khi dữ liệu đa cụm (ca xoay)
 
@@ -62,7 +139,7 @@ Mỗi mục: *công thức/cách hoạt động · vai trò trong hệ thống �
 - **Vì sao chọn**: không giả định 1 baseline duy nhất, nên không flag nhầm người ca xoay; vẫn bắt được
   lần đăng nhập "lạc" không thuộc ca nào.
 - **Lưu ý thiết kế**: **volume (đếm theo ngày) KHÔNG dùng DBSCAN** — một ngày spike là outlier cao,
-  không phải "cụm thứ hai". Volume dùng thẳng Modified Z-score (2 spike giống nhau nếu để DBSCAN với
+  không phải "cụm thứ hai". Volume dùng Poisson (mục 2b) (2 spike giống nhau nếu để DBSCAN với
   min_samples nhỏ sẽ tự thành 1 cụm và thoát phát hiện).
 - **Code**: `_density_outliers()`.
 - **Nguồn**: Ester, Kriegel, Sander & Xu (1996), *A Density-Based Algorithm for Discovering Clusters...*,
@@ -89,7 +166,7 @@ Mỗi mục: *công thức/cách hoạt động · vai trò trong hệ thống �
   circular mean qua `atan2(mean sin, mean cos)`, rồi lấy khoảng cách góc (wrap đúng vòng) trước khi áp
   dip test / Modified Z-score. Nếu dùng hiệu số tuyến tính thô sẽ sai hoàn toàn quanh mốc nửa đêm.
   Code: `_circular_hour_deviation()`.
-- **Baseline theo từng thứ-trong-tuần cho volume**: mỗi ngày so số lượng với **median của đúng thứ đó**
+- **Baseline theo từng thứ-trong-tuần cho volume**: mỗi ngày so số lượng với **median (λ) của đúng thứ đó**
   (thứ Hai so với các thứ Hai khác) — tương đương nhẹ của phần "seasonal" trong Seasonal-Hybrid ESD,
   tránh báo nhầm khi khối lượng vốn dao động theo ngày trong tuần. Code: `analyze_daily_volume_pattern()`.
 - **Tách theo activity type**: logon (22h) và logoff (6h) tự nhiên ở 2 cụm giờ khác nhau → phân tích
@@ -129,6 +206,6 @@ Câu hỏi
                  ├─ TIME-OF-DAY: circular hours → Dip Test
                  │      ├─ unimodal   → Modified Z-score (MeanAD fallback nếu MAD=0)
                  │      └─ multimodal → DBSCAN
-                 ├─ VOLUME: baseline theo thứ-trong-tuần → Modified Z-score (chỉ lệch lên)
+                 ├─ VOLUME: λ = median theo thứ-trong-tuần → Poisson upper-tail P(X≥count) + Bonferroni (chỉ lệch lên)
                  └─ POPULATION: Isolation Forest trên 4 tín hiệu × toàn bộ user → percentile
 ```
