@@ -6,9 +6,12 @@ import SwiftUI
 /// (owned by ContentView) so it survives this view being torn down on tab switch.
 struct ChatTabView: View {
     @ObservedObject var store: ChatStore
+    @State private var confirmClear = false
 
     var body: some View {
         VStack(spacing: 0) {
+            headerBar
+
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 14) {
@@ -40,6 +43,36 @@ struct ChatTabView: View {
         }
         .background(AppTheme.pageBackground)
         .task { await store.loadHistoryIfNeeded() }
+    }
+
+    /// Top bar with the "Clear chat" button. Disabled while a question is in flight or
+    /// when there is nothing to clear.
+    private var headerBar: some View {
+        HStack {
+            Spacer()
+            Button {
+                confirmClear = true
+            } label: {
+                Label("Clear chat", systemImage: "trash")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(AppTheme.textSecondary)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .disabled(store.messages.isEmpty || store.isSending)
+            .opacity(store.messages.isEmpty || store.isSending ? 0.4 : 1)
+            .confirmationDialog("Clear the chat history?", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Clear chat", role: .destructive) { store.clearHistory() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This empties the conversation. The records stay in the database (Results/Debug stats are not affected).")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 900)
+        .frame(maxWidth: .infinity)
     }
 
     private var emptyState: some View {

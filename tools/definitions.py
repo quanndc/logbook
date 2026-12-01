@@ -194,10 +194,12 @@ TOOLS = [
                 "question asks whether a user's behavior is unusual/abnormal/irregular, or asks to find "
                 "outliers/anomalies in their logon, device, file, email, or web activity, especially when "
                 "the question does NOT give a specific threshold. It fetches the user's full history and "
-                "runs robust statistics (time-of-day: Hartigan dip test -> Modified Z-score or DBSCAN; daily volume: Poisson upper-tail test). "
-                "analysis='time' finds events at an unusual TIME-OF-DAY for this user (e.g. a day-shift login "
-                "from someone who normally works nights - which a fixed off-hours filter would MISS). "
-                "analysis='volume' finds DAYS with an unusual NUMBER of events for that weekday."
+                "automatically runs ALL of these tests together, so you never need to choose one: (1) TIME-OF-DAY - an event at an "
+                "unusual hour for this user (Hartigan dip test -> Modified Z-score or DBSCAN); (2) DAILY VOLUME - a day with an "
+                "unusual number of events (Poisson upper-tail test); (3) BURST - a short stretch holding far more of the "
+                "activity than the user's whole history would predict, e.g. someone who suddenly STARTS using USB or emailing "
+                "an outside address (binomial concentration test, needs no clean baseline). The result starts with "
+                "UNUSUAL or NOTHING UNUSUAL."
             ),
             "parameters": {
                 "type": "object",
@@ -209,8 +211,6 @@ TOOLS = [
                                                 "email = emails; http = web browsing. If the result says there are no "
                                                 "events, it lists the other logs this user does have - then try the "
                                                 "one that fits the question.")},
-                    "analysis": {"type": "string", "enum": ["time", "volume"],
-                                 "description": "'time' = unusual time-of-day; 'volume' = unusual daily count. Default 'time'."},
                     "start_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},
                     "end_time": {"type": "string", "description": "Only if the user gave an explicit time bound. yyyy-MM-dd."},
                 },

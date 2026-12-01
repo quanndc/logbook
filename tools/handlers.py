@@ -317,8 +317,8 @@ def compute_risk_score(user: str, start_time: Optional[str] = None, end_time: Op
             "method_explanation": method_explanation}
 
 
-def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time",
-                     start_time: Optional[str] = None, end_time: Optional[str] = None):
+def _detect_single(user: str, event_type: str = "logon", analysis: str = "time",
+                   start_time: Optional[str] = None, end_time: Optional[str] = None):
     """Statistically detect anomalies in ONE user's own event history for one
     event type, relative to that user's own baseline - not a fixed rule.
 
@@ -337,6 +337,33 @@ def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time
     tf = _time_range_filter("date", start_time, end_time)
     if tf:
         must.append(tf)
+
+    if analysis == "burst":
+        # Concentration test: needs no clean baseline (see analyze_burst_pattern). Uses the
+        # user's whole history; only bursts overlapping the asked window are reported.
+        daily = _daily_counts(index, [{"term": {"user": user}}])
+        if not daily:
+            return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
+                    "summary": f"No {event_type} events found for user {user}; nothing to analyze."
+                               + _empty_result_hint(user, event_type)}
+        score_days = None
+        dt_s = _parse_datetime(start_time, end_of_day=False)
+        dt_e = _parse_datetime(end_time, end_of_day=True)
+        if dt_s and dt_e and dt_s > dt_e:
+            dt_s, dt_e = dt_e, dt_s
+        if dt_s or dt_e:
+            score_days = {d for d in daily
+                          if (not dt_s or d >= dt_s.date()) and (not dt_e or d <= dt_e.date())}
+            if not score_days:
+                return {"user": user, "event_type": event_type, "analysis": analysis, "n_events": 0,
+                        "summary": f"No {event_type} events for user {user} in that period; nothing to analyze."}
+        span_start, span_end = _user_span(user, daily)
+        result = PD.analyze_burst_pattern(daily, span_start, span_end, score_days=score_days,
+                                          label=_EVENT_NOUN.get(event_type, "events"))
+        result["user"] = user
+        result["event_type"] = event_type
+        result["total_matched"] = sum(daily.values())
+        return result
 
     if analysis == "volume":
         # The BASELINE comes from the user's FULL history (so a narrow question such
@@ -398,6 +425,78 @@ def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "time
         result["summary"] = (f"NOTE: user has {total} {event_type} events but the baseline used {cap} "
                              f"(safety cap) - the typical time may be approximate. ") + result["summary"]
     return result
+
+
+_EVENT_NOUN = {"logon": "logon events", "device": "USB device events", "file": "removable-media file copies",
+               "email": "emails", "http": "web visits"}
+
+
+def _user_span(user: str, daily: dict):
+    """The period over which this user was OBSERVED (first to last logon), falling back to the
+    span of the activity itself. Used as the 'exposure' length for the burst test."""
+    from datetime import datetime as _dt
+    es = get_client()
+    lo = hi = None
+    try:
+        r = es.search(index="insider-logon", size=0, query={"term": {"user": user}},
+                      aggs={"mn": {"min": {"field": "date"}}, "mx": {"max": {"field": "date"}}})
+        mn, mx = r["aggregations"]["mn"]["value"], r["aggregations"]["mx"]["value"]
+        if mn is not None and mx is not None:
+            lo, hi = _dt.utcfromtimestamp(mn / 1000).date(), _dt.utcfromtimestamp(mx / 1000).date()
+    except Exception:  # noqa: BLE001 - fall back below
+        pass
+    days = sorted(daily)
+    if lo is None or hi is None:
+        lo, hi = days[0], days[-1]
+    return min(lo, days[0]), max(hi, days[-1])
+
+
+_STRIP_VERDICT = ("UNUSUAL - ", "NOTHING UNUSUAL - ")
+
+
+def _strip_verdict(text: str) -> str:
+    for p in _STRIP_VERDICT:
+        if text.startswith(p):
+            return text[len(p):]
+    return text
+
+
+def detect_anomalies(user: str, event_type: str = "logon", analysis: str = "all",
+                     start_time: Optional[str] = None, end_time: Optional[str] = None):
+    """Statistical anomaly detection for ONE user and one event type, relative to that user's
+    own history. analysis = "time" | "volume" | "burst" runs one test; "all" (default) runs all
+    three and merges them, so the caller (a small LLM) does not have to guess which test fits
+    - an insider's tell can be an odd hour, a heavy day, or a sudden short burst."""
+    if analysis != "all":
+        return _detect_single(user, event_type, analysis, start_time, end_time)
+    names = ("time", "volume", "burst")
+    parts = {a: _detect_single(user, event_type, a, start_time, end_time) for a in names}
+    if all("error" in p for p in parts.values()):
+        return parts["time"]
+
+    def flagged(p):
+        return bool(p.get("outliers") or p.get("outlier_days"))
+
+    hit = [a for a in names if flagged(parts[a])]
+    if hit:
+        summary = "UNUSUAL - " + " ".join(_strip_verdict(parts[a].get("summary", "")) for a in hit)
+    else:
+        summary = "NOTHING UNUSUAL - " + " ".join(_strip_verdict(parts[a].get("summary", "")) for a in names
+                                                  if parts[a].get("summary"))
+    computation = []
+    for a in names:
+        for line in parts[a].get("computation", []) or []:
+            computation.append(f"[{a}] {line}")
+    return {
+        "user": user, "event_type": event_type, "analysis": "all",
+        "found_by": hit,
+        "outliers": [o for a in names for o in (parts[a].get("outliers") or [])][:20],
+        "outlier_days": [o for a in names for o in (parts[a].get("outlier_days") or [])][:20],
+        "method_explanation": " | ".join(f"{a}: {parts[a].get('method_explanation', '')}" for a in names
+                                         if parts[a].get("method_explanation")),
+        "computation": computation,
+        "summary": summary,
+    }
 
 
 def _daily_counts(index: str, must: list) -> dict:

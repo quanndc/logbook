@@ -16,6 +16,24 @@ final class ChatStore: ObservableObject {
     private var loadingTask: Task<Void, Never>?
     private var didLoadHistory = false
 
+    /// "Clear chat" does NOT delete the server-side records (they also feed the Results
+    /// stats and are the only copy of past runs). It stores a cutoff time instead, and
+    /// restore below only shows exchanges newer than it - so the chat stays empty after
+    /// an app restart while the data stays intact.
+    private static let clearedAtKey = "chatClearedAt"
+    private var clearedAt: Date {
+        let t = UserDefaults.standard.double(forKey: Self.clearedAtKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : .distantPast
+    }
+
+    func clearHistory() {
+        guard !isSending else { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.clearedAtKey)
+        messages = []
+        didLoadHistory = true   // don't re-fetch and bring the hidden history back
+        isLoadingHistory = false
+    }
+
     /// Chat exchanges are persisted server-side (source='chat' in ClickHouse) so
     /// this history survives app restarts too - restore it as user/agent message
     /// pairs, oldest first. Only runs once per app launch (guarded), so switching
@@ -25,7 +43,8 @@ final class ChatStore: ObservableObject {
         didLoadHistory = true
         defer { isLoadingHistory = false }
         guard let data = try? await APIClient.resultsSummary(sources: ["chat"]) else { return }
-        let chronological = data.recent.sorted { $0.ts < $1.ts }
+        let cutoff = clearedAt
+        let chronological = data.recent.filter { $0.timestamp > cutoff }.sorted { $0.ts < $1.ts }
         var restored: [ChatMessage] = []
         for run in chronological {
             let t = run.timestamp

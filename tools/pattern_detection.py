@@ -35,7 +35,7 @@ from typing import Optional
 import numpy as np
 from diptest import diptest
 from sklearn.cluster import DBSCAN
-from scipy.stats import poisson
+from scipy.stats import binom, poisson
 from sklearn.ensemble import IsolationForest
 
 MAX_EVENTS_FOR_PATTERN_ANALYSIS = 300  # safety ceiling; see agent.py's DATA COVERAGE rule
@@ -217,12 +217,13 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
         # Multimodal = the user keeps MORE THAN ONE regular schedule (e.g. rotating
         # shifts). A single "typical time" would be a meaningless average of the two,
         # so phrase it as multiple routines rather than one.
+        if gr["method"] == "insufficient_data":
+            parts.append(f"Not enough {label} events ({gr['n']}) to tell what is normal for this user.")
+            continue
         multi = not gr.get("unimodal", True)
         routine = (f"more than one regular {label} schedule (such as rotating shifts)" if multi
                    else f"a regular {label} time around {gr['typical_time']}")
-        if gr["method"] == "insufficient_data":
-            parts.append(f"Not enough {label} events ({gr['n']}) to tell what is normal for this user.")
-        elif gr["outliers"]:
+        if gr["outliers"]:
             ev = "; ".join(f"{d} at {t}" for d, t in (_date_time(o["date"]) for o in gr["outliers"][:5]))
             n_out = len(gr["outliers"])
             parts.append(
@@ -286,7 +287,9 @@ def analyze_time_of_day_pattern(events: list, date_field: str = "date",
         "per_group": {g: {k: v for k, v in r.items() if k != "outliers"} for g, r in group_results.items()},
         "method_explanation": method_explanation,
         "computation": computation,
-        "summary": " ".join(parts),
+        # Lead with an unambiguous verdict so the final answer cannot read "every event fits"
+        # in one sentence and drop the flagged event as harmless in the next.
+        "summary": (("UNUSUAL - " if all_outliers else "NOTHING UNUSUAL - ") + " ".join(parts)),
     }
 
 
@@ -410,6 +413,120 @@ def analyze_daily_volume_pattern(events: list = None, date_field: str = "date",
             if outliers else
             "The user's day-to-day activity volume is steady, with no day standing out as unusually busy."
         ),
+    }
+
+
+BURST_WINDOW_DAYS = 14   # design choice: how short a stretch counts as a "burst"
+
+
+def analyze_burst_pattern(daily_counts: dict, span_start, span_end, window_days: int = BURST_WINDOW_DAYS,
+                          score_days: set = None, label: str = "events") -> dict:
+    """Detects a BURST: a short stretch in which a user did far more of an activity than the
+    rest of their whole observed history would predict - the typical shape of an insider
+    who suddenly STARTS using USB, uploading, or mailing a competitor.
+
+    Why a concentration test instead of a baseline comparison: for a user who had never used
+    the activity before, the whole history IS the attack, so any "usual level/time" built from
+    it is built from the attack itself and nothing looks unusual (the baseline is contaminated).
+    A concentration test needs no clean baseline. Under the null hypothesis that the user's N
+    events are spread evenly over their L observed days, the number falling in a window of w
+    days is Binomial(N, w/L); a window is flagged when P(X >= k) is below alpha divided by the
+    number of non-overlapping windows tested (Bonferroni, Dunn 1961). This is the classic
+    scan-statistic idea (Kulldorff-style temporal scan), kept simple; window length and alpha
+    are design choices, not values taken from a paper."""
+    from datetime import timedelta
+    N = int(sum(daily_counts.values()))
+    L = (span_end - span_start).days + 1
+    if N < 3:
+        return {"method": "insufficient_data", "outlier_days": [],
+                "summary": f"Only {N} {label} in this user's history - too few to tell a burst from normal."}
+    if window_days >= L / 2:
+        return {"method": "insufficient_data", "outlier_days": [],
+                "summary": "This user's observed history is too short to tell a short burst from normal."}
+    p0 = window_days / L
+    m_tests = max(1, int(math.ceil(L / window_days)))
+    alpha = VOLUME_ALPHA / m_tests
+
+    # window counts via prefix sums over the observed span
+    day0 = span_start
+    counts = [0] * L
+    for d, c in daily_counts.items():
+        i = (d - day0).days
+        if 0 <= i < L:
+            counts[i] += c
+    pref = [0]
+    for c in counts:
+        pref.append(pref[-1] + c)
+    flagged = []   # (start_idx, k, p)
+    for i in range(0, L - window_days + 1):
+        k = pref[i + window_days] - pref[i]
+        if k >= 2:
+            pv = float(binom.sf(k - 1, N, p0))
+            if pv < alpha:
+                flagged.append((i, k, pv))
+
+    # merge overlapping/adjacent flagged windows into bursts
+    bursts = []
+    for i, k, pv in flagged:
+        if bursts and i <= bursts[-1]["end_idx"] + 1:
+            b = bursts[-1]
+            b["end_idx"] = max(b["end_idx"], i + window_days - 1)
+            b["p"] = min(b["p"], pv)
+            b["k"] = max(b["k"], k)
+        else:
+            bursts.append({"start_idx": i, "end_idx": i + window_days - 1, "p": pv, "k": k})
+    out = []
+    for b in bursts:
+        s_d = day0 + timedelta(days=b["start_idx"])
+        e_d = day0 + timedelta(days=b["end_idx"])
+        in_burst = sum(c for d, c in daily_counts.items() if s_d <= d <= e_d)
+        # tighten the reported range to the days that actually had events
+        active = sorted(d for d in daily_counts if s_d <= d <= e_d)
+        if active:
+            s_d, e_d = active[0], active[-1]
+        if score_days is not None and not any(s_d <= sd <= e_d for sd in score_days):
+            continue
+        out.append({"date": s_d.isoformat(), "end": e_d.isoformat(), "count": in_burst,
+                    "total_events": N, "p_value": b["p"]})
+
+    computation = [
+        f"Step 1 — This user has {N} {label} in total, over {L} observed days ({span_start} to {span_end}).",
+        f"Step 2 — If those {N} were spread evenly, a {window_days}-day window would hold each one with "
+        f"probability {window_days}/{L} = {p0:.3f}.",
+        f"Step 3 — Significance bar: {m_tests} separate {window_days}-day windows are tested, so a window must have "
+        f"probability below α = {VOLUME_ALPHA} / {m_tests} = {alpha:.1e} (Bonferroni).",
+    ]
+    for o in out[:5]:
+        k = o["count"]
+        computation.append(
+            f"Step 4 — {o['date']} to {o['end']}: {k} of the {N} {label} fall in one {window_days}-day stretch. "
+            f"Chance of that many by luck: P(X ≥ {k}) = {o['p_value']:.1e} < α={alpha:.1e} ⇒ UNUSUAL burst."
+        )
+    if not out:
+        best = max(range(0, L - window_days + 1), key=lambda i: pref[i + window_days] - pref[i])
+        kb = pref[best + window_days] - pref[best]
+        pb = float(binom.sf(kb - 1, N, p0))
+        computation.append(
+            f"Step 4 — Closest call: the busiest {window_days}-day stretch ({day0 + timedelta(days=best)}) holds {kb} of "
+            f"{N}; chance by luck P(X ≥ {kb}) = {pb:.1e} ≥ α={alpha:.1e} ⇒ within normal spread, not flagged."
+        )
+    if out:
+        ev = "; ".join(f"{o['date']} to {o['end']} ({o['count']} of {o['total_events']} {label})" for o in out[:3])
+        summary = (f"UNUSUAL - this user's {label} are heavily concentrated in a short stretch: {ev}. "
+                   f"That is far more than an even spread over their {L}-day history would give.")
+    else:
+        summary = f"NOTHING UNUSUAL - this user's {label} are spread across their history with no short stretch standing out."
+    return {
+        "method": "burst_scan",
+        "method_explanation": (
+            f"Factor analysed: how concentrated this activity is in time. N events over L observed days; a "
+            f"{window_days}-day window is flagged when P(X ≥ k | Binomial(N, {window_days}/L)) < "
+            f"{VOLUME_ALPHA}/(L/{window_days}) (Bonferroni). Needs no clean baseline, so it still works when the "
+            "activity only exists because of the attack (the user never did it before)."),
+        "computation": computation,
+        "n_bursts": len(out),
+        "outlier_days": out[:20],
+        "summary": summary,
     }
 
 
